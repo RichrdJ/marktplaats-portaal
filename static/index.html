@@ -72,7 +72,11 @@ textarea{min-height:160px;resize:vertical}
 <main>
   <div id="job"></div>
   <div id="ads"></div>
-  <div class="tools">
+  <div class="tools" style="margin-top:20px">
+    <label style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" id="autoPlace" style="width:auto">
+      Automatisch plaatsen: het portaal klikt zelf op "Plaats je advertentie" (geen controle vooraf in de browser)</label>
+  </div>
+  <div class="tools" style="margin-top:12px">
     <span>Hulpmiddelen:</span>
     <button id="btnImportAll">Alle advertenties van mijn account importeren</button>
     <button id="btnDiag">Diagnose van huidige Chrome-pagina opslaan</button>
@@ -152,6 +156,7 @@ function render(){
   $('#dot').className='dot'+(state.chrome?' on':'');
   if(state.vncPort){ const a=$('#btnVnc'); a.hidden=false; a.href=`http://${location.hostname}:${state.vncPort}/vnc.html?autoconnect=1&resize=scale`+(state.vncPassword?`#password=${encodeURIComponent(state.vncPassword)}`:''); }
   $('#btnLogout').hidden=!state.auth;
+  if(state.settings) $('#autoPlace').checked=!!state.settings.autoPlace;
   $('#chromeTxt').textContent=state.chrome?'Chrome gekoppeld':'Chrome niet gestart';
   const j=state.job;
   if(j.state==='idle'){ $('#job').innerHTML=''; }
@@ -224,6 +229,7 @@ $('#frm').addEventListener('submit',async e=>{
   const r=await api('/api/ads',body); if(!r.error) $('#dlg').close();
 });
 $('#btnNew').onclick=()=>openForm(null);
+$('#autoPlace').onchange=e=>api('/api/settings',{autoPlace:e.target.checked});
 $('#btnChrome').onclick=()=>api('/api/chrome/open');
 $('#btnDiag').onclick=()=>api('/api/diagnose');
 $('#btnImport').onclick=async()=>{ const url=await ask('Plak de link van je advertentie op Marktplaats:',{input:true,placeholder:'https://www.marktplaats.nl/...',ok:'Importeren'}); if(url) api('/api/import',{url}); };
@@ -235,7 +241,7 @@ $('#ads').addEventListener('click',async e=>{
   if(a==='del'&&await ask(`"${ad.title}" uit het portaal wissen? De advertentie op Marktplaats blijft staan.`,{ok:'Wissen'})) api(`/api/ads/${id}/delete`);
   if(a==='repost'){
     const live=ad.mpItemId||ad.mpUrl;
-    if(!live||await ask(`"${ad.title}" herplaatsen?\n\nDe huidige advertentie op Marktplaats wordt verwijderd (bekeken-teller, favorieten en berichten gaan verloren) en opnieuw klaargezet. Je bevestigt het verwijderen en het plaatsen zelf in Chrome.`,{ok:'Herplaatsen'})) api(`/api/ads/${id}/repost`);
+    if(!live||await ask(`"${ad.title}" herplaatsen?\n\nDe huidige advertentie op Marktplaats wordt verwijderd (bekeken-teller, favorieten en berichten gaan verloren) en opnieuw klaargezet. ${state.settings&&state.settings.autoPlace?'Automatisch plaatsen staat aan: de advertentie wordt zonder controle vooraf geplaatst.':'Je controleert en plaatst de advertentie zelf in de browser.'}`,{ok:'Herplaatsen'})) api(`/api/ads/${id}/repost`);
   }
 });
 </script>

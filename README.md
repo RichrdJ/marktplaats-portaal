@@ -8,6 +8,12 @@ halfautomatisch te herplaatsen (oude advertentie verwijderen, nieuwe klaarzetten
 - **Herplaatsen**: het portaal zet het verwijderen in gang, kiest de categorie en vult het
   plaatsformulier in (inclusief gratis pakket en Direct Kopen). Het bevestigen van het
   verwijderen en de klik op *Plaats je advertentie* doe je zelf.
+- Kiest bij het verwijderen zelf de reden *Niet verkocht via Marktplaats* en zet het pakketformaat
+  standaard op *Klein pakket*.
+- **Automatisch plaatsen** (optie onderaan het portaal, standaard uit): het portaal klikt dan zelf op
+  *Plaats je advertentie*, zodat je de browser alleen nog nodig hebt om in te loggen of als
+  Marktplaats om een extra controle vraagt. Vooraf controleert het portaal of titel, beschrijving en
+  aantal foto's in het formulier kloppen; zo niet, dan plaatst het niet automatisch.
 - Je logt zelf in bij Marktplaats; het portaal vult geen wachtwoorden in en slaat ze niet op.
 - Er is geen omzeiling van botdetectie: bij een captcha of extra controle los je die zelf op.
 

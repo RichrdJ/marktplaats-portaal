@@ -77,6 +77,29 @@ def add_history(ad_id, text):
         save_ads(ads)
 
 
+SETTINGS_FILE = os.path.join(DATA, "settings.json")
+DEFAULT_SETTINGS = {"autoPlace": False}
+
+
+def load_settings():
+    out = dict(DEFAULT_SETTINGS)
+    try:
+        with open(SETTINGS_FILE) as f:
+            out.update({k: v for k, v in json.load(f).items() if k in DEFAULT_SETTINGS})
+    except Exception:
+        pass
+    return out
+
+
+def save_settings(new):
+    with lock:
+        cur = load_settings()
+        cur.update({k: bool(v) for k, v in new.items() if k in DEFAULT_SETTINGS})
+        with open(SETTINGS_FILE, "w") as f:
+            json.dump(cur, f)
+        return cur
+
+
 def now():
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -522,7 +545,14 @@ def remove_old(page, item_id):
         b.click(); res(true);},600));
     })(%s)""" % json.dumps(item_id), False)
     if clicked:
-        log("Verwijderen gestart voor de oude advertentie. Kies in Chrome zo nodig een reden en bevestig.", "action")
+        # In het venster 'Advertentie verwijderen' de reden 'Niet verkocht via Marktplaats' kiezen.
+        reason = r"""(function(){const m=document.querySelector('.ReactModal__Content,[role=dialog]');if(!m)return false;
+          const b=[...m.querySelectorAll('button')].find(x=>/^\s*niet verkocht via marktplaats\s*$/i.test(x.innerText||''));
+          if(!b)return false;b.click();return true;})()"""
+        if wait_for(lambda: page.eval(reason), 10) is True:
+            log("Verwijderen gestart met reden 'Niet verkocht via Marktplaats'.")
+        else:
+            log("Verwijderen gestart voor de oude advertentie. Kies in de browser zo nodig een reden en bevestig.", "action")
     else:
         log("Kon de verwijderknop niet vinden. Verwijder de oude advertentie zelf in Chrome, of klik hier op Overslaan.", "action")
     JOB["state"] = "waiting"
@@ -585,9 +615,16 @@ def open_form(page, ad):
 
 def fill_form(page, ad):
     """Vult het plaatsformulier in. Klikt nergens op plaatsen of betalen."""
-    time.sleep(1.5)
+    time.sleep(3)  # formulier laten uitladen (Marktplaats kan een eerder concept terugzetten)
     page.eval(HELPERS)
     done, missed = [], []
+    # Foto's uit een eerder, niet afgemaakt concept weghalen, zodat advertenties niet door elkaar lopen.
+    stale = page.try_eval(r"""(async function(){let n=0;for(let i=0;i<40;i++){
+        const img=document.querySelector('img[data-testid^="uploaded-image-"]');if(!img)break;
+        const li=img.closest('li')||img.parentElement.parentElement;const b=li&&li.querySelector('button[aria-label="delete"]');
+        if(!b)break;b.click();n++;await new Promise(r=>setTimeout(r,500));}return n;})()""", 0)
+    if stale:
+        log("Er stond nog een concept in het formulier; %d oude foto's zijn daaruit verwijderd." % stale, "warn")
     files = [os.path.join(PHOTOS, ad["id"], f) for f in ad.get("photos", [])]
     files = [f for f in files if os.path.exists(f)]
     if files:
@@ -622,6 +659,9 @@ def fill_form(page, ad):
         if not page.try_eval("__pf.check(%s)" % json.dumps(ad["deliveryMethod"].replace(" ", "_")), False):
             attr_missed.append("Levering: %s" % ad["deliveryMethod"])
 
+    if page.try_eval("__pf.check('Radio-kleinPakket-s')", False):
+        done.append("pakketformaat klein pakket")
+
     ptype = {"BIDDING": "FAST_BID"}.get(ad.get("priceType") or "FIXED", ad.get("priceType") or "FIXED")
     if page.try_eval("__pf.setSelect('Dropdown-prijstype',%s)" % json.dumps(ptype), False):
         time.sleep(0.5)
@@ -640,6 +680,23 @@ def fill_form(page, ad):
     if not page.try_eval("__pf.check('feature-FREE')", False):
         missed.append("pakket 'Gratis' aanvinken")
     page.try_eval("document.activeElement&&document.activeElement.blur()")
+
+    # Nacontrole: staat er precies wat er hoort te staan?
+    count_js = "document.querySelectorAll('img[data-testid^=\"uploaded-image-\"]').length"
+    if files:
+        end = time.time() + 25
+        while time.time() < end and (page.try_eval(count_js, 0) or 0) < len(files):
+            time.sleep(1)
+    squash = lambda t: re.sub(r"\s+", "", t or "")
+    got = page.try_eval("""({t:(document.getElementById('title_nl-NL')||{}).value||'',
+        d:(document.getElementById('DescriptionEditor_nl-NL')||{}).innerText||'',n:%s})""" % count_js, {}) or {}
+    problems = []
+    if got.get("t", "").strip() != ad["title"].strip():
+        problems.append("titel wijkt af")
+    if squash(got.get("d")) != squash(ad.get("description")):
+        problems.append("beschrijving wijkt af")
+    if got.get("n", 0) != len(files):
+        problems.append("%s foto's in het formulier in plaats van %d" % (got.get("n", 0), len(files)))
     page.try_eval("window.scrollTo(0,0)")
     if done:
         log("Ingevuld: %s. Het gratis pakket is geselecteerd." % ", ".join(done))
@@ -647,7 +704,9 @@ def fill_form(page, ad):
         log("Niet automatisch gelukt: %s. Vul dit zelf in." % ", ".join(missed), "warn")
     if attr_missed:
         log("Controleer zelf deze kenmerken: %s." % "; ".join(attr_missed), "warn")
-    return done, missed + attr_missed
+    if problems:
+        log("Nacontrole van het formulier: %s. Corrigeer dit in de browser voordat je plaatst." % "; ".join(problems), "warn")
+    return done, missed + attr_missed, not problems and not missed
 
 
 def job_repost(page, ad_id):
@@ -661,8 +720,23 @@ def job_repost(page, ad_id):
         remove_old(page, old_id)
 
     open_form(page, ad)
-    fill_form(page, get_ad(ad_id))
-    log("Controleer alles in Chrome (ook verzendopties) en klik zelf op 'Plaats je advertentie'. Het portaal wacht tot dat gelukt is.", "action")
+    _, _, verified = fill_form(page, get_ad(ad_id))
+    auto = load_settings()["autoPlace"]
+    if auto and not verified:
+        auto = False
+        log("Automatisch plaatsen overgeslagen omdat het formulier niet klopt met de advertentie.", "warn")
+    if auto:
+        time.sleep(2.5)  # foto's laten uploaden
+        page.try_eval(r"""new Promise(res=>{let n=0;const t=setInterval(()=>{
+            const busy=document.querySelector('[class*="ImageUploader"] [class*="oading" i],[class*="ImageUploader"] [class*="pinner" i]');
+            if(!busy||++n>40){clearInterval(t);res(true);}},500);})""")
+        if page.try_eval("(b=>b&&!b.disabled&&(b.scrollIntoView({block:'center'}),b.click(),true))(document.querySelector('[data-testid=\"place-listing-submit-button\"]'))", False):
+            log("Op 'Plaats je advertentie' geklikt. Wachten op bevestiging van Marktplaats...")
+        else:
+            auto = False
+            log("Kon de plaatsknop niet vinden.", "warn")
+    if not auto:
+        log("Controleer alles in de browser (ook verzendopties) en klik zelf op 'Plaats je advertentie'. Het portaal wacht tot dat gelukt is.", "action")
     JOB["state"] = "waiting"
 
     def placed():
@@ -670,7 +744,12 @@ def job_repost(page, ad_id):
         m = ITEM_RE.search(u)
         return bool(m and m.group(1) != old_id) or ("/plaats" not in u and "marktplaats.nl" in u and "/identity/" not in u)
 
-    res = wait_for(placed, 1200, can_skip=True)
+    res = wait_for(placed, 45, can_skip=True) if auto else None
+    if auto and res is False:
+        log("Marktplaats heeft de advertentie nog niet geplaatst (mogelijk een verplicht veld of een controle). "
+            "Open de browser, maak het formulier af en klik zelf op 'Plaats je advertentie'.", "action")
+    if res is not True and res != "skip":
+        res = wait_for(placed, 1200, can_skip=True)
     JOB["state"] = "running"
     if res is not True:
         log("Niet gezien dat de advertentie is geplaatst. Plak de nieuwe link bij Bewerken als je hem wel hebt geplaatst.", "warn")
@@ -857,7 +936,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/state":
             return self.send_json({"ads": load_ads(), "job": JOB, "chrome": chrome_running(), "vncPort": VNC_PORT,
-                                   "vncPassword": VNC_PASSWORD, "auth": AUTH_REQUIRED})
+                                   "vncPassword": VNC_PASSWORD, "auth": AUTH_REQUIRED, "settings": load_settings()})
         m = re.match(r"^/photos/([a-f0-9]{12})/([A-Za-z0-9._-]+)$", path)
         if m:
             fp = os.path.join(PHOTOS, m.group(1), m.group(2))
@@ -894,6 +973,8 @@ class Handler(BaseHTTPRequestHandler):
                 start_job("Chrome openen", job_open)
             elif path == "/api/diagnose":
                 start_job("Diagnose", job_diagnose)
+            elif path == "/api/settings":
+                save_settings(body)
             elif path == "/api/job/skip":
                 JOB["skip"] = True
             elif path == "/api/job/cancel":
