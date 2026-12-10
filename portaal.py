@@ -5,7 +5,7 @@ Geen extra installaties nodig: alleen Python 3 en Google Chrome.
 Het portaal stuurt een apart Chrome-venster aan (eigen profiel in data/chrome-profile)
 waarin je zelf inlogt. Wachtwoorden worden nergens door het portaal opgeslagen of ingevuld.
 """
-import base64, json, os, re, shutil, socket, struct, subprocess, sys, threading, time, uuid
+import base64, hmac, json, os, re, shutil, socket, struct, subprocess, sys, threading, time, uuid
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -18,6 +18,7 @@ PROFILE = os.environ.get("PORTAAL_PROFILE") or os.path.join(DATA, "chrome-profil
 HOST = os.environ.get("PORTAAL_HOST", "127.0.0.1")
 # Hostnamen waarop het portaal mag worden benaderd (bijv. de naam of het IP-adres van je server).
 ALLOWED_HOSTS = {"localhost", "127.0.0.1"} | {h.strip() for h in os.environ.get("PORTAAL_ALLOWED_HOSTS", "").split(",") if h.strip()}
+PASSWORD = os.environ.get("PORTAAL_PASSWORD", "")  # indien gezet: inloggen vereist (gebruikersnaam maakt niet uit)
 CHROME_FLAGS = os.environ.get("PORTAAL_CHROME_FLAGS", "").split()
 VNC_PORT = os.environ.get("PORTAAL_VNC_PORT", "")  # gezet in de Docker-versie: poort van de meekijkpagina
 PORT = int(os.environ.get("PORTAAL_PORT", "8765"))
@@ -751,12 +752,27 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def local_only(self):
+        """Toegangscontrole: toegestane hostnaam, geen verzoeken vanaf andere websites, en zo nodig wachtwoord."""
         host = (self.headers.get("Host") or "").split(":")[0]
         origin = self.headers.get("Origin")
-        ok = host in ALLOWED_HOSTS and (not origin or urlparse(origin).hostname in ALLOWED_HOSTS)
-        if not ok:
-            self.send_json({"error": "Alleen lokaal toegankelijk."}, 403)
-        return ok
+        if not (("*" in ALLOWED_HOSTS or host in ALLOWED_HOSTS) and (not origin or urlparse(origin).hostname == host)):
+            self.send_json({"error": "Geen toegang vanaf dit adres."}, 403)
+            return False
+        if PASSWORD:
+            given = ""
+            auth = self.headers.get("Authorization") or ""
+            if auth.startswith("Basic "):
+                try:
+                    given = base64.b64decode(auth[6:]).decode("utf-8", "replace").split(":", 1)[-1]
+                except Exception:
+                    pass
+            if not hmac.compare_digest(given.encode(), PASSWORD.encode()):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Marktplaats-portaal", charset="UTF-8"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+        return True
 
     def do_GET(self):
         if not self.local_only():
@@ -812,6 +828,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if HOST not in ("127.0.0.1", "localhost") and not PASSWORD:
+        print("WAARSCHUWING: het portaal is bereikbaar vanaf het netwerk zonder wachtwoord. Zet PORTAAL_PASSWORD.", flush=True)
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     print("Marktplaats-portaal draait op http://localhost:%d  (stoppen: Ctrl+C)" % PORT, flush=True)
     if "--open" in sys.argv:

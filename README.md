@@ -19,27 +19,38 @@ halfautomatisch te herplaatsen (oude advertentie verwijderen, nieuwe klaarzetten
 De container bevat een eigen Chromium op een virtueel scherm. Je bekijkt en bedient die browser
 via een webpagina (noVNC); je eigen browser wordt niet aangestuurd.
 
+### Docker Swarm (stack)
+
+```bash
+PORTAAL_PASSWORD='kies-een-wachtwoord' docker stack deploy -c docker-stack.yml --with-registry-auth marktplaats
+```
+
+- Portaal: `http://<server>:4848`
+- Browser in de container: `http://<server>:4849/vnc.html?autoconnect=1&resize=scale`
+  (ook via de knop **Browser bekijken** in het portaal)
+
+In een stack zijn de poorten vanaf het hele netwerk bereikbaar, daarom is `PORTAAL_PASSWORD`
+verplicht. Het portaal vraagt om dat wachtwoord (gebruikersnaam maakt niet uit) en de meekijkpagina
+ook (VNC gebruikt alleen de eerste 8 tekens). De verbinding is niet versleuteld: gebruik dit alleen
+op je eigen netwerk of achter een VPN/reverse proxy met HTTPS.
+
+Staat het image op GitHub nog op privé, log dan op de server eerst in met `docker login ghcr.io`
+(GitHub-gebruikersnaam en een token met `read:packages`), of zet het pakket op openbaar via
+GitHub → Packages → marktplaats-portaal → Package settings.
+
+### Docker Compose (één machine)
+
 ```bash
 docker compose up -d --build
 ```
 
-- Portaal: http://localhost:8765
-- Browser in de container: http://localhost:6080/vnc.html?autoconnect=1&resize=scale
-  (ook via de knop **Browser bekijken** in het portaal)
+- Portaal: http://localhost:4848
+- Browser in de container: http://localhost:4849/vnc.html?autoconnect=1&resize=scale
 
-Eerste keer: klik in het portaal op **Chrome openen / inloggen**, open **Browser bekijken** en log
-daar in bij Marktplaats. De login blijft bewaard in `data/chromium-profile-docker`.
+Met Compose staan de poorten alleen open op de machine zelf (`127.0.0.1`).
 
-Kant-en-klaar image (wordt bij elke release gebouwd):
-
-```bash
-docker pull ghcr.io/richrdj/marktplaats-portaal:latest
-```
-
-Het portaal heeft geen eigen login. De poorten staan daarom standaard alleen open op de machine
-zelf (`127.0.0.1`). Wil je het vanaf een ander apparaat benaderen, pas dan de poorten in
-`docker-compose.yml` aan, zet `PORTAAL_ALLOWED_HOSTS` en zorg zelf voor afscherming
-(bijvoorbeeld een VPN of reverse proxy met login).
+Eerste keer (beide varianten): klik in het portaal op **Chrome openen / inloggen**, open
+**Browser bekijken** en log daar in bij Marktplaats. De login blijft bewaard in het datavolume.
 
 ## Variant 2: direct op macOS (Google Chrome)
 
@@ -55,9 +66,11 @@ Het portaal opent een apart Chrome-venster met een eigen profiel (`data/chrome-p
 
 | Variabele | Standaard | Betekenis |
 | --- | --- | --- |
-| `PORTAAL_PORT` | `8765` | Poort van het portaal |
+| `PORTAAL_PORT` | `8765` (Docker: `4848`) | Poort van het portaal |
+| `PORTAAL_VNC_PORT` | Docker: `4849` | Poort van de meekijkpagina |
+| `PORTAAL_PASSWORD` | leeg | Wachtwoord voor portaal en meekijkpagina |
 | `PORTAAL_HOST` | `127.0.0.1` | Adres waarop het portaal luistert |
-| `PORTAAL_ALLOWED_HOSTS` | leeg | Extra hostnamen/IP-adressen waarop het portaal benaderd mag worden |
+| `PORTAAL_ALLOWED_HOSTS` | leeg | Extra hostnamen/IP-adressen waarop het portaal benaderd mag worden (`*` = alle) |
 | `PORTAAL_CHROME` | Google Chrome op macOS | Pad naar Chrome/Chromium |
 | `PORTAAL_PROFILE` | `data/chrome-profile` | Map van het browserprofiel |
 | `PORTAAL_CHROME_FLAGS` | leeg | Extra opstartopties voor de browser |
