@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marktplaats-portaal</title>
+<style>
+:root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1b;--mute:#6b6a66;--line:#e2e0da;--accent:#e8590c;--accent-ink:#fff;--ok:#2b8a3e;--warn:#b7791f;--err:#c92a2a;--soft:#f0eee9}
+@media (prefers-color-scheme:dark){:root{--bg:#161615;--card:#1f1f1d;--ink:#eceae5;--mute:#9c9a94;--line:#33322f;--accent:#ff7a33;--accent-ink:#1a1a18;--ok:#69db7c;--warn:#f0b866;--err:#ff8787;--soft:#2a2927}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:18px 24px;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:5}
+h1{font-size:18px;margin:0;margin-right:auto;letter-spacing:-.01em}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--mute);margin-right:6px}
+.dot.on{background:var(--ok)}
+.status{color:var(--mute);font-size:13px;margin-right:6px}
+main{max-width:980px;margin:0 auto;padding:24px 16px 80px}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:7px 13px;border-radius:8px;cursor:pointer}
+button:hover{background:var(--soft)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+button.primary:hover{filter:brightness(1.07);background:var(--accent)}
+button.danger{color:var(--err)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.job{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:10px;padding:14px 16px;margin-bottom:20px}
+.job h2{font-size:15px;margin:0 0 8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.job h2 span.t{margin-right:auto}
+.job ol{list-style:none;margin:0;padding:0;font-size:14px;max-height:260px;overflow:auto}
+.job li{padding:3px 0;display:flex;gap:10px}
+.job li time{color:var(--mute);font-variant-numeric:tabular-nums;flex:none}
+.job li.action{font-weight:600;color:var(--accent)}
+.job li.ok{color:var(--ok)} .job li.warn{color:var(--warn)} .job li.error{color:var(--err)}
+.ad{display:grid;grid-template-columns:92px 1fr auto;gap:14px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px}
+.ad img,.ad .ph{width:92px;height:72px;object-fit:cover;border-radius:6px;background:var(--soft)}
+.ad h3{margin:0;font-size:15px;overflow-wrap:anywhere}
+.ad .meta{color:var(--mute);font-size:13px}
+.ad .meta a{color:inherit}
+.ad .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.badge{display:inline-block;font-size:12px;padding:1px 8px;border-radius:99px;background:var(--soft);color:var(--mute);margin-right:6px}
+.badge.live{background:color-mix(in srgb,var(--ok) 18%,transparent);color:var(--ok)}
+.empty{text-align:center;color:var(--mute);padding:50px 20px;border:1px dashed var(--line);border-radius:10px}
+dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);padding:0;width:min(640px,calc(100vw - 32px))}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+form{padding:20px;display:grid;gap:12px}
+#ask{width:min(460px,calc(100vw - 32px))}
+form h2{margin:0;font-size:17px}
+label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
+input,textarea,select{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;width:100%}
+textarea{min-height:160px;resize:vertical}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.thumbs{display:flex;gap:8px;flex-wrap:wrap}
+.thumbs div{position:relative}
+.thumbs img{width:76px;height:60px;object-fit:cover;border-radius:6px;display:block}
+.thumbs button{position:absolute;top:-6px;right:-6px;width:22px;height:22px;padding:0;border-radius:50%;line-height:1;font-size:13px}
+.foot{display:flex;gap:8px;justify-content:flex-end}
+.tools{margin-top:28px;color:var(--mute);font-size:13px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+.tools button{font-size:13px;padding:4px 10px}
+@media (max-width:640px){.ad{grid-template-columns:64px 1fr}.ad img,.ad .ph{width:64px;height:52px}.ad .acts{grid-column:1/-1;justify-content:flex-start}.row{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Marktplaats-portaal</h1>
+  <span class="status"><span class="dot" id="dot"></span><span id="chromeTxt">Chrome niet gestart</span></span>
+  <button id="btnChrome">Chrome openen / inloggen</button>
+  <a id="btnVnc" target="_blank" rel="noopener" hidden><button type="button">Browser bekijken</button></a>
+  <button id="btnImport">Importeren</button>
+  <button class="primary" id="btnNew">Nieuwe advertentie</button>
+</header>
+<main>
+  <div id="job"></div>
+  <div id="ads"></div>
+  <div class="tools">
+    <span>Hulpmiddelen:</span>
+    <button id="btnImportAll">Alle advertenties van mijn account importeren</button>
+    <button id="btnDiag">Diagnose van huidige Chrome-pagina opslaan</button>
+  </div>
+</main>
+
+<dialog id="dlg">
+  <form id="frm">
+    <h2 id="frmTitle">Advertentie</h2>
+    <label>Titel<input name="title" required maxlength="60"></label>
+    <label>Beschrijving<textarea name="description"></textarea></label>
+    <div class="row">
+      <label>Prijstype<select name="priceType">
+        <option value="FIXED">Vaste prijs</option><option value="FAST_BID">Bieden</option>
+        <option value="FREE">Gratis</option><option value="SEE_DESCRIPTION">Zie omschrijving</option>
+        <option value="OTHER">Anders</option></select></label>
+      <label>Prijs (€)<input name="price" inputmode="decimal" placeholder="25,00"></label>
+    </div>
+    <label style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" name="buyNow" style="width:auto"> Direct Kopen toestaan (bij vaste prijs)</label>
+    <label>Categorie (geheugensteun bij het plaatsen)<input name="category" placeholder="Bijv. Fietsen en Brommers > Fietsen | Heren"></label>
+    <label>Link van de huidige advertentie op Marktplaats (leeg = nog niet geplaatst)<input name="mpUrl" placeholder="https://www.marktplaats.nl/v/..."></label>
+    <label>Foto's (eerste is de hoofdfoto)<input type="file" id="files" accept="image/*" multiple></label>
+    <div class="thumbs" id="thumbs"></div>
+    <div class="foot">
+      <button type="button" id="btnCancel">Annuleren</button>
+      <button class="primary" type="submit">Opslaan</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="ask">
+  <form method="dialog" id="askFrm">
+    <div id="askMsg" style="white-space:pre-wrap"></div>
+    <input id="askInput" hidden>
+    <div class="foot">
+      <button type="button" id="askNo">Annuleren</button>
+      <button class="primary" type="submit" id="askYes">OK</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const $=s=>document.querySelector(s);
+// Eigen dialoogvenster: sommige browsers (zoals het ingebouwde venster van Claude) tonen confirm()/prompt() niet.
+function ask(msg,opt={}){
+  return new Promise(res=>{
+    const d=$('#ask'), inp=$('#askInput');
+    $('#askMsg').textContent=msg; inp.hidden=!opt.input; inp.value=''; inp.placeholder=opt.placeholder||'';
+    $('#askYes').textContent=opt.ok||'OK'; $('#askNo').hidden=!!opt.noCancel;
+    const done=v=>{ $('#askFrm').onsubmit=null; $('#askNo').onclick=null; d.oncancel=null; d.close(); res(v); };
+    $('#askFrm').onsubmit=e=>{ e.preventDefault(); done(opt.input?inp.value.trim():true); };
+    $('#askNo').onclick=()=>done(opt.input?'':false); d.oncancel=e=>{ e.preventDefault(); done(opt.input?'':false); };
+    d.showModal(); if(opt.input) inp.focus();
+  });
+}
+let state={ads:[],job:{state:'idle',steps:[]},chrome:false}, editing=null, photos=[];
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const busy=()=>['running','waiting'].includes(state.job.state);
+async function api(path,body){
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+  const j=await r.json(); if(j.error) ask(j.error,{noCancel:true}); await refresh(); return j;
+}
+function fmtDate(s){ if(!s) return ''; const d=new Date(s); return d.toLocaleDateString('nl-NL',{day:'numeric',month:'short'})+' '+d.toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'}); }
+function render(){
+  $('#dot').className='dot'+(state.chrome?' on':'');
+  if(state.vncPort){ const a=$('#btnVnc'); a.hidden=false; a.href=`http://${location.hostname}:${state.vncPort}/vnc.html?autoconnect=1&resize=scale`; }
+  $('#chromeTxt').textContent=state.chrome?'Chrome gekoppeld':'Chrome niet gestart';
+  const j=state.job;
+  if(j.state==='idle'){ $('#job').innerHTML=''; }
+  else{
+    const label={running:'Bezig…',waiting:'Wacht op jou',done:'Klaar',error:'Mislukt'}[j.state];
+    $('#job').innerHTML=`<div class="job"><h2><span class="t">${esc(j.title)}</span><span class="badge">${label}</span>
+      ${j.canSkip?'<button data-j="skip">Overslaan</button>':''}${busy()?'<button data-j="cancel" class="danger">Annuleren</button>':''}</h2>
+      <ol>${j.steps.map(s=>`<li class="${s.kind}"><time>${s.at}</time><span>${esc(s.msg)}</span></li>`).join('')}</ol></div>`;
+    const ol=$('#job ol'); ol.scrollTop=ol.scrollHeight;
+  }
+  $('#ads').innerHTML=state.ads.length?state.ads.map(a=>{
+    const live=!!a.mpItemId||!!a.mpUrl;
+    const img=a.photos&&a.photos[0]?`<img src="/photos/${a.id}/${encodeURIComponent(a.photos[0])}" alt="">`:'<div class="ph"></div>';
+    const price=a.priceType&&a.priceType!=='FIXED'?({FAST_BID:'Bieden',BIDDING:'Bieden',FREE:'Gratis',SEE_DESCRIPTION:'Zie omschrijving'}[a.priceType]||a.priceType):(a.price?'€ '+esc(a.price):'geen prijs');
+    return `<div class="ad">${img}<div><h3>${esc(a.title)}</h3>
+      <div class="meta"><span class="badge ${live?'live':''}">${live?'Op Marktplaats':'Concept'}</span>${price} · ${(a.photos||[]).length} foto's
+      ${a.lastPosted?' · laatst geplaatst '+fmtDate(a.lastPosted):''}${a.mpUrl?` · <a href="${esc(a.mpUrl)}" target="_blank" rel="noopener">bekijk</a>`:''}</div></div>
+      <div class="acts"><button class="primary" data-a="repost" data-id="${a.id}" ${busy()?'disabled':''}>${live?'Herplaatsen':'Plaatsen'}</button>
+      <button data-a="edit" data-id="${a.id}">Bewerken</button><button class="danger" data-a="del" data-id="${a.id}">Wissen</button></div></div>`;
+  }).join(''):'<div class="empty">Nog geen advertenties. Maak er een aan, of importeer een bestaande advertentie via zijn Marktplaats-link.</div>';
+}
+let lastTxt='';
+async function refresh(){ try{ const txt=await (await fetch('/api/state')).text(); if(txt===lastTxt) return; lastTxt=txt; state=JSON.parse(txt); render(); }catch(e){} }
+setInterval(()=>{ if(!$('#dlg').open&&!$('#ask').open) refresh(); },1500); refresh();
+
+function drawThumbs(){
+  $('#thumbs').innerHTML=photos.map((p,i)=>`<div><img src="${p.file?`/photos/${editing}/${encodeURIComponent(p.file)}`:p.data}" alt=""><button type="button" data-rm="${i}" title="Verwijderen">×</button></div>`).join('');
+}
+function openForm(ad){
+  editing=ad?ad.id:null; const f=$('#frm'); f.reset();
+  $('#frmTitle').textContent=ad?'Advertentie bewerken':'Nieuwe advertentie';
+  for(const k of ['title','description','price','priceType','category','mpUrl']) f.elements[k].value=(ad&&ad[k])||(k==='priceType'?'FIXED':'');
+  if(![...f.elements.priceType.options].some(o=>o.value===f.elements.priceType.value)) f.elements.priceType.value='OTHER';
+  f.elements.buyNow.checked=!ad||ad.buyNow!==false;
+  photos=ad?(ad.photos||[]).map(file=>({file})):[]; drawThumbs(); $('#dlg').showModal();
+}
+$('#files').addEventListener('change',async e=>{
+  for(const file of e.target.files){
+    const data=await new Promise(res=>{const r=new FileReader(); r.onload=()=>res(r.result); r.readAsDataURL(file);});
+    photos.push({name:file.name,data});
+  }
+  e.target.value=''; drawThumbs();
+});
+$('#thumbs').addEventListener('click',e=>{ const i=e.target.dataset.rm; if(i!==undefined){ photos.splice(+i,1); drawThumbs(); }});
+$('#btnCancel').onclick=()=>$('#dlg').close();
+$('#frm').addEventListener('submit',async e=>{
+  e.preventDefault(); const f=e.target, body={id:editing,photos};
+  for(const k of ['title','description','price','priceType','category','mpUrl']) body[k]=f.elements[k].value;
+  body.buyNow=f.elements.buyNow.checked;
+  const r=await api('/api/ads',body); if(!r.error) $('#dlg').close();
+});
+$('#btnNew').onclick=()=>openForm(null);
+$('#btnChrome').onclick=()=>api('/api/chrome/open');
+$('#btnDiag').onclick=()=>api('/api/diagnose');
+$('#btnImport').onclick=async()=>{ const url=await ask('Plak de link van je advertentie op Marktplaats:',{input:true,placeholder:'https://www.marktplaats.nl/...',ok:'Importeren'}); if(url) api('/api/import',{url}); };
+$('#btnImportAll').onclick=async()=>{ if(await ask('Alle advertenties van je account ophalen en in het portaal bewaren?',{ok:'Importeren'})) api('/api/import-all'); };
+$('#job').addEventListener('click',e=>{ const j=e.target.dataset.j; if(j) api('/api/job/'+j); });
+$('#ads').addEventListener('click',async e=>{
+  const {a,id}=e.target.dataset; if(!a) return; const ad=state.ads.find(x=>x.id===id);
+  if(a==='edit') openForm(ad);
+  if(a==='del'&&await ask(`"${ad.title}" uit het portaal wissen? De advertentie op Marktplaats blijft staan.`,{ok:'Wissen'})) api(`/api/ads/${id}/delete`);
+  if(a==='repost'){
+    const live=ad.mpItemId||ad.mpUrl;
+    if(!live||await ask(`"${ad.title}" herplaatsen?\n\nDe huidige advertentie op Marktplaats wordt verwijderd (bekeken-teller, favorieten en berichten gaan verloren) en opnieuw klaargezet. Je bevestigt het verwijderen en het plaatsen zelf in Chrome.`,{ok:'Herplaatsen'})) api(`/api/ads/${id}/repost`);
+  }
+});
+</script>
+</body>
+</html>

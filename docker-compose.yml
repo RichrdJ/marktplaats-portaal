@@ -1,0 +1,17 @@
+services:
+  portaal:
+    build: .
+    container_name: marktplaats-portaal
+    restart: unless-stopped
+    ports:
+      # Alleen bereikbaar vanaf de machine zelf. Het portaal heeft geen eigen login:
+      # wie erbij kan, kan de ingelogde Marktplaats-browser bedienen.
+      - "127.0.0.1:8765:8765"   # portaal
+      - "127.0.0.1:6080:6080"   # browser bekijken (noVNC)
+    volumes:
+      - ./data:/app/data        # advertenties, foto's en het ingelogde browserprofiel
+    shm_size: "1gb"
+    # Benader je het portaal via een andere naam of IP-adres dan localhost, vul die dan hier in
+    # en pas de poorten hierboven aan (bijv. "8765:8765").
+    # environment:
+    #   PORTAAL_ALLOWED_HOSTS: "nas.local,192.168.1.10"
