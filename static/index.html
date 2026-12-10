@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Marktplaats-portaal</title>
+<title>Advertentieportaal</title>
 <style>
 :root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1b;--mute:#6b6a66;--line:#e2e0da;--accent:#e8590c;--accent-ink:#fff;--ok:#2b8a3e;--warn:#b7791f;--err:#c92a2a;--soft:#f0eee9}
 @media (prefers-color-scheme:dark){:root{--bg:#161615;--card:#1f1f1d;--ink:#eceae5;--mute:#9c9a94;--line:#33322f;--accent:#ff7a33;--accent-ink:#1a1a18;--ok:#69db7c;--warn:#f0b866;--err:#ff8787;--soft:#2a2927}}
@@ -54,6 +54,11 @@ textarea{min-height:160px;resize:vertical}
 .thumbs img{width:76px;height:60px;object-fit:cover;border-radius:6px;display:block}
 .thumbs button{position:absolute;top:-6px;right:-6px;width:22px;height:22px;padding:0;border-radius:50%;line-height:1;font-size:13px}
 .foot{display:flex;gap:8px;justify-content:flex-end}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:20px}
+.tabs button{border:0;border-bottom:3px solid transparent;border-radius:0;background:none;padding:10px 16px;font-weight:600;color:var(--mute)}
+.tabs button:hover{background:none;color:var(--ink)}
+.tabs button.on{color:var(--ink);border-bottom-color:var(--accent)}
+.tabs span{font-weight:400;color:var(--mute);font-size:13px}
 .tools{margin-top:28px;color:var(--mute);font-size:13px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
 .tools button{font-size:13px;padding:4px 10px}
 @media (max-width:640px){.ad{grid-template-columns:64px 1fr}.ad img,.ad .ph{width:64px;height:52px}.ad .acts{grid-column:1/-1;justify-content:flex-start}.row{grid-template-columns:1fr}}
@@ -61,25 +66,30 @@ textarea{min-height:160px;resize:vertical}
 </head>
 <body>
 <header>
-  <h1>Marktplaats-portaal</h1>
+  <h1>Advertentieportaal</h1>
   <span class="status"><span class="dot" id="dot"></span><span id="chromeTxt">Chrome niet gestart</span></span>
-  <button id="btnChrome">Chrome openen / inloggen</button>
+  <button id="btnChrome">Browser openen / inloggen</button>
   <a id="btnVnc" target="_blank" rel="noopener" hidden><button type="button">Browser bekijken</button></a>
-  <button id="btnImport">Importeren</button>
-  <button class="primary" id="btnNew">Nieuwe advertentie</button>
+  <button id="btnImport" data-site="marktplaats">Importeren</button>
+  <button id="btnVintedImport" data-site="vinted">Artikelen importeren</button>
+  <button class="primary" id="btnNew" data-site="marktplaats">Nieuwe advertentie</button>
   <button id="btnLogout" hidden>Uitloggen</button>
 </header>
 <main>
+  <nav class="tabs" id="tabs">
+    <button data-tab="marktplaats">Marktplaats <span id="cntMp"></span></button>
+    <button data-tab="vinted">Vinted <span id="cntVi"></span></button>
+  </nav>
   <div id="job"></div>
   <div id="ads"></div>
   <div class="tools" style="margin-top:20px">
     <label style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" id="autoPlace" style="width:auto">
-      Automatisch plaatsen: het portaal klikt zelf op "Plaats je advertentie". Zet dit uit als je elke advertentie eerst zelf wilt controleren.</label>
+      Automatisch plaatsen: het portaal klikt zelf op de plaatsknop (Marktplaats en Vinted). Zet dit uit als je elke advertentie eerst zelf wilt controleren.</label>
   </div>
-  <div class="tools" style="margin-top:12px">
+  <div class="tools" style="margin-top:12px" data-site="marktplaats">
     <span>Hulpmiddelen:</span>
-    <button id="btnImportAll">Alle advertenties van mijn account importeren</button>
-    <button id="btnDiag">Diagnose van huidige Chrome-pagina opslaan</button>
+    <button id="btnImportAll" data-site="marktplaats">Alle advertenties van mijn account importeren</button>
+    <button id="btnDiag" data-site="marktplaats">Diagnose van huidige browserpagina opslaan</button>
   </div>
 </main>
 
@@ -89,15 +99,15 @@ textarea{min-height:160px;resize:vertical}
     <label>Titel<input name="title" required maxlength="60"></label>
     <label>Beschrijving<textarea name="description"></textarea></label>
     <div class="row">
-      <label>Prijstype<select name="priceType">
+      <label data-site="marktplaats">Prijstype<select name="priceType">
         <option value="FIXED">Vaste prijs</option><option value="FAST_BID">Bieden</option>
         <option value="FREE">Gratis</option><option value="SEE_DESCRIPTION">Zie omschrijving</option>
         <option value="OTHER">Anders</option></select></label>
       <label>Prijs (€)<input name="price" inputmode="decimal" placeholder="25,00"></label>
     </div>
-    <label style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" name="buyNow" style="width:auto"> Direct Kopen toestaan (bij vaste prijs)</label>
-    <label>Categorie (geheugensteun bij het plaatsen)<input name="category" placeholder="Bijv. Fietsen en Brommers > Fietsen | Heren"></label>
-    <label>Link van de huidige advertentie op Marktplaats (leeg = nog niet geplaatst)<input name="mpUrl" placeholder="https://www.marktplaats.nl/v/..."></label>
+    <label data-site="marktplaats" style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" name="buyNow" style="width:auto"> Direct Kopen toestaan (bij vaste prijs)</label>
+    <label data-site="marktplaats">Categorie (geheugensteun bij het plaatsen)<input name="category" placeholder="Bijv. Fietsen en Brommers > Fietsen | Heren"></label>
+    <label>Link van de huidige advertentie (leeg = nog niet geplaatst)<input name="mpUrl" placeholder="https://..."></label>
     <label>Foto's (eerste is de hoofdfoto)<input type="file" id="files" accept="image/*" multiple></label>
     <div class="thumbs" id="thumbs"></div>
     <div class="foot">
@@ -144,6 +154,10 @@ function ask(msg,opt={}){
   });
 }
 let state={ads:[],job:{state:'idle',steps:[]},chrome:false}, editing=null, photos=[];
+let site='marktplaats'; try{ if(localStorage.getItem('portaal-tab')==='vinted') site='vinted'; }catch(e){}
+const siteOf=a=>a.site||'marktplaats';
+const siteName=s=>s==='vinted'?'Vinted':'Marktplaats';
+function applySite(scope,s){ scope.querySelectorAll('[data-site]').forEach(e=>{ e.hidden=e.dataset.site!==s; }); }
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const busy=()=>['running','waiting'].includes(state.job.state);
 async function api(path,body){
@@ -157,7 +171,12 @@ function render(){
   if(state.vncPort){ const a=$('#btnVnc'); a.hidden=false; a.href=`http://${location.hostname}:${state.vncPort}/vnc.html?autoconnect=1&resize=scale`+(state.vncPassword?`#password=${encodeURIComponent(state.vncPassword)}`:''); }
   $('#btnLogout').hidden=!state.auth;
   if(state.settings) $('#autoPlace').checked=!!state.settings.autoPlace;
-  $('#chromeTxt').textContent=state.chrome?'Chrome gekoppeld':'Chrome niet gestart';
+  $('#chromeTxt').textContent=state.chrome?'Browser gekoppeld':'Browser niet gestart';
+  applySite(document.querySelector('header'),site); applySite(document.querySelector('main'),site);
+  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.tab===site));
+  $('#cntMp').textContent='('+state.ads.filter(a=>siteOf(a)==='marktplaats').length+')';
+  $('#cntVi').textContent='('+state.ads.filter(a=>siteOf(a)==='vinted').length+')';
+  const ads=state.ads.filter(a=>siteOf(a)===site);
   const j=state.job;
   if(j.state==='idle'){ $('#job').innerHTML=''; }
   else{
@@ -167,16 +186,16 @@ function render(){
       <ol>${j.steps.map(s=>`<li class="${s.kind}"><time>${s.at}</time><span>${esc(s.msg)}</span></li>`).join('')}</ol></div>`;
     const ol=$('#job ol'); ol.scrollTop=ol.scrollHeight;
   }
-  $('#ads').innerHTML=state.ads.length?state.ads.map(a=>{
+  $('#ads').innerHTML=ads.length?ads.map(a=>{
     const live=!!a.mpItemId||!!a.mpUrl;
     const img=a.photos&&a.photos[0]?`<img src="/photos/${a.id}/${encodeURIComponent(a.photos[0])}" alt="">`:'<div class="ph"></div>';
     const price=a.priceType&&a.priceType!=='FIXED'?({FAST_BID:'Bieden',BIDDING:'Bieden',FREE:'Gratis',SEE_DESCRIPTION:'Zie omschrijving'}[a.priceType]||a.priceType):(a.price?'€ '+esc(a.price):'geen prijs');
     return `<div class="ad">${img}<div><h3>${esc(a.title)}</h3>
-      <div class="meta"><span class="badge ${live?'live':''}">${live?'Op Marktplaats':'Concept'}</span>${price} · ${(a.photos||[]).length} foto's
+      <div class="meta"><span class="badge ${live?'live':''}">${live?'Op '+siteName(site):'Concept'}</span>${price} · ${(a.photos||[]).length} foto's
       ${a.lastPosted?' · laatst geplaatst '+fmtDate(a.lastPosted):''}${a.mpUrl?` · <a href="${esc(a.mpUrl)}" target="_blank" rel="noopener">bekijk</a>`:''}</div></div>
       <div class="acts"><button class="primary" data-a="repost" data-id="${a.id}" ${busy()?'disabled':''}>${live?'Herplaatsen':'Plaatsen'}</button>
       <button data-a="edit" data-id="${a.id}">Bewerken</button><button class="danger" data-a="del" data-id="${a.id}">Wissen</button></div></div>`;
-  }).join(''):'<div class="empty">Nog geen advertenties. Maak er een aan, of importeer een bestaande advertentie via zijn Marktplaats-link.</div>';
+  }).join(''):`<div class="empty">${site==='vinted'?'Nog geen Vinted-artikelen. Log in via "Browser openen / inloggen" en klik daarna op "Artikelen importeren".':'Nog geen advertenties. Maak er een aan, of importeer een bestaande advertentie via zijn Marktplaats-link.'}</div>`;
 }
 let lastTxt='';
 async function showAuth(){
@@ -206,7 +225,7 @@ function drawThumbs(){
   $('#thumbs').innerHTML=photos.map((p,i)=>`<div><img src="${p.file?`/photos/${editing}/${encodeURIComponent(p.file)}`:p.data}" alt=""><button type="button" data-rm="${i}" title="Verwijderen">×</button></div>`).join('');
 }
 function openForm(ad){
-  editing=ad?ad.id:null; const f=$('#frm'); f.reset();
+  editing=ad?ad.id:null; const f=$('#frm'); f.reset(); applySite(f,ad?siteOf(ad):'marktplaats');
   $('#frmTitle').textContent=ad?'Advertentie bewerken':'Nieuwe advertentie';
   for(const k of ['title','description','price','priceType','category','mpUrl']) f.elements[k].value=(ad&&ad[k])||(k==='priceType'?'FIXED':'');
   if(![...f.elements.priceType.options].some(o=>o.value===f.elements.priceType.value)) f.elements.priceType.value='OTHER';
@@ -230,7 +249,9 @@ $('#frm').addEventListener('submit',async e=>{
 });
 $('#btnNew').onclick=()=>openForm(null);
 $('#autoPlace').onchange=e=>api('/api/settings',{autoPlace:e.target.checked});
-$('#btnChrome').onclick=()=>api('/api/chrome/open');
+$('#btnChrome').onclick=()=>api(site==='vinted'?'/api/vinted/open':'/api/chrome/open');
+$('#btnVintedImport').onclick=async()=>{ if(await ask('Alle actieve artikelen van je Vinted-account ophalen en in het portaal bewaren?',{ok:'Importeren'})) api('/api/vinted/import-all'); };
+$('#tabs').addEventListener('click',e=>{ const t=e.target.closest('button'); if(!t) return; site=t.dataset.tab; try{ localStorage.setItem('portaal-tab',site); }catch(e){} render(); });
 $('#btnDiag').onclick=()=>api('/api/diagnose');
 $('#btnImport').onclick=async()=>{ const url=await ask('Plak de link van je advertentie op Marktplaats:',{input:true,placeholder:'https://www.marktplaats.nl/...',ok:'Importeren'}); if(url) api('/api/import',{url}); };
 $('#btnImportAll').onclick=async()=>{ if(await ask('Alle advertenties van je account ophalen en in het portaal bewaren?',{ok:'Importeren'})) api('/api/import-all'); };
@@ -238,10 +259,10 @@ $('#job').addEventListener('click',e=>{ const j=e.target.dataset.j; if(j) api('/
 $('#ads').addEventListener('click',async e=>{
   const {a,id}=e.target.dataset; if(!a) return; const ad=state.ads.find(x=>x.id===id);
   if(a==='edit') openForm(ad);
-  if(a==='del'&&await ask(`"${ad.title}" uit het portaal wissen? De advertentie op Marktplaats blijft staan.`,{ok:'Wissen'})) api(`/api/ads/${id}/delete`);
+  if(a==='del'&&await ask(`"${ad.title}" uit het portaal wissen? De advertentie op ${siteName(siteOf(ad))} blijft staan.`,{ok:'Wissen'})) api(`/api/ads/${id}/delete`);
   if(a==='repost'){
     const live=ad.mpItemId||ad.mpUrl;
-    if(!live||await ask(`"${ad.title}" herplaatsen?\n\nDe huidige advertentie op Marktplaats wordt verwijderd (bekeken-teller, favorieten en berichten gaan verloren) en opnieuw klaargezet. ${state.settings&&state.settings.autoPlace?'Automatisch plaatsen staat aan: de advertentie wordt zonder controle vooraf geplaatst.':'Je controleert en plaatst de advertentie zelf in de browser.'}`,{ok:'Herplaatsen'})) api(`/api/ads/${id}/repost`);
+    if(!live||await ask(`"${ad.title}" herplaatsen?\n\nDe huidige advertentie op ${siteName(siteOf(ad))} wordt verwijderd (bekeken-teller, favorieten en berichten gaan verloren) en opnieuw klaargezet. ${state.settings&&state.settings.autoPlace?'Automatisch plaatsen staat aan: de advertentie wordt zonder controle vooraf geplaatst.':'Je controleert en plaatst de advertentie zelf in de browser.'}`,{ok:'Herplaatsen'})) api(`/api/ads/${id}/repost`);
   }
 });
 </script>

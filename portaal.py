@@ -117,10 +117,13 @@ def upsert_ad(body):
             ad = {"id": uuid.uuid4().hex[:12], "created": now(), "photos": [], "history": []}
             ads.append(ad)
         for k in ("title", "description", "price", "priceType", "category", "mpUrl",
-                  "categoryIds", "bucketId", "attributes", "deliveryMethod", "buyNow"):
+                  "categoryIds", "bucketId", "attributes", "deliveryMethod", "buyNow", "site", "vinted"):
             if k in body:
                 ad[k] = (body[k] or "").strip() if isinstance(body[k], str) else body[k]
-        m = ITEM_RE.search(ad.get("mpUrl") or "")
+        if ad.get("site") == "vinted":
+            m = re.search(r"/items/(\d+)", ad.get("mpUrl") or "")
+        else:
+            m = ITEM_RE.search(ad.get("mpUrl") or "")
         ad["mpItemId"] = m.group(1) if m else ""
         if "photos" in body:
             folder = os.path.join(PHOTOS, ad["id"])
@@ -299,12 +302,14 @@ def ensure_chrome(url=MP + "/"):
 class Page:
     """Eén tabblad in het portaal-Chrome."""
 
-    def __init__(self):
+    def __init__(self, host="marktplaats.nl"):
         ensure_chrome()
         pages = [t for t in cdp_http("/json") if t.get("type") == "page"]
-        target = next((t for t in pages if "marktplaats.nl" in t.get("url", "")), None) or (pages[0] if pages else None)
-        if target is None:
-            target = cdp_http("/json/new?about:blank", "PUT")
+        target = next((t for t in pages if host in t.get("url", "")), None)
+        if target is None:  # eigen tabblad per site, zodat taken elkaars pagina niet overschrijven
+            blank = next((t for t in pages if t.get("url", "") in ("about:blank", "chrome://newtab/", "chrome://new-tab-page/")), None)
+            target = blank or cdp_http("/json/new?https://www.%s/" % host, "PUT")
+            time.sleep(1.5)
         self.ws = WS(target["webSocketDebuggerUrl"])
         self.n = 0
         self.cmd("Page.enable")
@@ -378,9 +383,9 @@ class Page:
             self.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "text": ch, "key": ch})
             self.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": ch})
 
-    def set_files(self, paths):
+    def set_files(self, paths, selector="input[type=file]"):
         doc = self.cmd("DOM.getDocument", {"depth": 0})
-        node = self.cmd("DOM.querySelector", {"nodeId": doc["root"]["nodeId"], "selector": "input[type=file]"})
+        node = self.cmd("DOM.querySelector", {"nodeId": doc["root"]["nodeId"], "selector": selector})
         if not node.get("nodeId"):
             return False
         self.cmd("DOM.setFileInputFiles", {"files": paths, "nodeId": node["nodeId"]})
@@ -489,7 +494,7 @@ def wait_for(check, timeout, can_skip=False):
         JOB["canSkip"] = False
 
 
-def start_job(title, fn, *args):
+def start_job(title, fn, *args, host="marktplaats.nl"):
     with lock:
         if JOB["state"] in ("running", "waiting"):
             raise RuntimeError("Er loopt al een taak. Wacht tot die klaar is of annuleer hem.")
@@ -498,7 +503,7 @@ def start_job(title, fn, *args):
     def run():
         page = None
         try:
-            page = Page()
+            page = Page(host)
             fn(page, *args)
             JOB["state"] = "done"
         except Stop:
@@ -780,7 +785,7 @@ def import_one(page, url):
     if not info or not info.get("title"):
         raise RuntimeError("Kon de advertentie niet uitlezen op %s" % url)
     cents = info.get("priceCents") or 0
-    existing = next((a for a in load_ads() if a.get("mpItemId") == info["itemId"]), None)
+    existing = next((a for a in load_ads() if a.get("site") != "vinted" and a.get("mpItemId") == info["itemId"]), None)
     ad = upsert_ad({
         "id": existing["id"] if existing else None, "title": info["title"], "description": info["description"],
         "price": ("%d,%02d" % (cents // 100, cents % 100)) if cents else "",
@@ -846,6 +851,318 @@ def job_diagnose(page):
     with open(os.path.join(DATA, "diagnose.json"), "w", encoding="utf-8") as f:
         json.dump(info, f, ensure_ascii=False, indent=2)
     log("Paginastructuur van %s opgeslagen in data/diagnose.json." % info.get("url"), "ok")
+
+
+
+# ---------------------------------------------------------------- Vinted
+VINTED = "https://www.vinted.nl"
+V_FETCH = "(u=>fetch(u,{credentials:'include',headers:{accept:'application/json'}}).then(r=>r.ok?r.json():({__status:r.status})).catch(e=>({__status:0})))"
+
+
+def v_api(page, path):
+    """Leest gegevens van Vinted op vanuit de ingelogde pagina zelf (alleen lezen)."""
+    return page.eval("%s(%s)" % (V_FETCH, json.dumps(path))) or {}
+
+
+def v_click(page, selector, timeout=8, mouse=False):
+    """Klikt op een element zodra het bestaat (mouse=True: echte muisklik op het midden van het element)."""
+    js = "(e=>e?(e.scrollIntoView({block:'center'}),e.click(),true):false)(document.querySelector(%s))" % json.dumps(selector)
+    if mouse:
+        js = ("(e=>{if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();"
+              "return r.width?[r.left+r.width/2,r.top+r.height/2]:null})(document.querySelector(%s))" % json.dumps(selector))
+    end = time.time() + timeout
+    while time.time() < end:
+        hit = page.try_eval(js, None)
+        if hit and mouse:
+            time.sleep(0.3)
+            hit = page.try_eval(js, None) or hit  # positie na het scrollen
+            for t in ("mousePressed", "mouseReleased"):
+                page.cmd("Input.dispatchMouseEvent", {"type": t, "x": hit[0], "y": hit[1], "button": "left", "clickCount": 1})
+        if hit:
+            time.sleep(0.7)
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def v_close_dropdown(page):
+    for t in ("keyDown", "keyUp"):
+        page.cmd("Input.dispatchKeyEvent", {"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+    page.try_eval("document.body.click()")
+    time.sleep(0.5)
+
+
+def v_sync(page, checked_js, click_selector, wanted, mouse=False):
+    """Zet een meerkeuzelijst precies op de gewenste waarden (Vinted selecteert soms zelf al iets voor)."""
+    wanted = {str(w) for w in wanted}
+    for _ in range(8):  # na elke klik opnieuw kijken: Vinted vervangt soms zelf een eerdere keuze
+        current = {str(c) for c in (page.try_eval(checked_js, []) or [])}
+        if current == wanted:
+            return True
+        extra, missing = sorted(current - wanted), sorted(wanted - current)
+        v_click(page, click_selector % (extra[0] if extra else missing[0]), 4, mouse)
+    return {str(c) for c in (page.try_eval(checked_js, []) or [])} == wanted
+
+
+def v_type(page, element_id, text):
+    if not page.try_eval("(e=>e?(e.scrollIntoView({block:'center'}),e.focus(),e.select&&e.select(),true):false)(document.getElementById(%s))" % json.dumps(element_id), False):
+        return False
+    time.sleep(0.2)
+    page.cmd("Input.insertText", {"text": text})
+    time.sleep(0.3)
+    return True
+
+
+def vinted_login(page):
+    if "vinted.nl" not in page.url():
+        page.goto(VINTED + "/")
+    uid = lambda: (v_api(page, "/api/v2/users/current").get("user") or {}).get("id")
+    me = uid()
+    if not me:
+        log("Je bent niet ingelogd bij Vinted. Log zelf in in de browser van het portaal (tabblad Vinted); daarna gaat het vanzelf verder.", "action")
+        JOB["state"] = "waiting"
+        ok = wait_for(lambda: bool(uid()), 600)
+        JOB["state"] = "running"
+        if not ok:
+            raise RuntimeError("Niet ingelogd bij Vinted binnen 10 minuten.")
+        me = uid()
+        log("Ingelogd bij Vinted.")
+    return me
+
+
+def vinted_import_one(page, item_id):
+    d = v_api(page, "/api/v2/item_upload/items/%s" % item_id)
+    it = d.get("item") or d
+    if not it.get("title"):
+        raise RuntimeError("Kon Vinted-artikel %s niet uitlezen." % item_id)
+    path = page.try_eval(r"""%s('/api/v2/item_upload/catalogs').then(j=>{const f=(ns,p)=>{for(const n of ns||[]){const q=[...p,[n.id,n.title]];
+        if(n.id===%d)return q;const r=f(n.catalogs,q);if(r)return r;}return null};return f(j.catalogs,[])})""" % (V_FETCH, int(it.get("catalog_id") or 0)), None) or []
+    try:
+        cents = int(round(float((it.get("price") or {}).get("amount") or 0) * 100))
+    except (TypeError, ValueError):
+        cents = 0
+    existing = next((a for a in load_ads() if a.get("site") == "vinted" and a.get("mpItemId") == str(it["id"])), None)
+    ad = upsert_ad({
+        "id": existing["id"] if existing else None, "site": "vinted", "title": it["title"], "description": it.get("description") or "",
+        "price": ("%d,%02d" % (cents // 100, cents % 100)) if cents else "", "priceType": "FIXED",
+        "category": " > ".join(t for _, t in path), "mpUrl": "%s/items/%s" % (VINTED, it["id"]),
+        "vinted": {"catalogPath": [i for i, _ in path], "brandId": it.get("brand_id"),
+                   "brandTitle": (it.get("brand_dto") or {}).get("title") or "",
+                   "colorIds": [c for c in (it.get("color1_id"), it.get("color2_id")) if c],
+                   "packageSizeId": it.get("package_size_id"),
+                   "attributes": [{"code": a.get("code"), "ids": a.get("ids") or []} for a in it.get("item_attributes") or []]}})
+    if not existing or not existing.get("photos"):
+        folder = os.path.join(PHOTOS, ad["id"])
+        os.makedirs(folder, exist_ok=True)
+        names = []
+        for i, ph in enumerate((it.get("photos") or [])[:20]):
+            src = ph.get("full_size_url") or ph.get("url") or ""
+            if urlparse(src).scheme != "https":
+                continue
+            try:
+                req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    raw = r.read(25 * 1024 * 1024)
+                fn = "%02d-foto.jpg" % (i + 1)
+                with open(os.path.join(folder, fn), "wb") as f:
+                    f.write(raw)
+                names.append(fn)
+            except Exception as e:
+                log("Foto %d niet opgehaald: %s" % (i + 1, e), "warn")
+        update_ad(ad["id"], photos=names)
+    add_history(ad["id"], "Geïmporteerd van Vinted")
+    log("Geïmporteerd: %s (%d foto's)." % (it["title"], len(get_ad(ad["id"])["photos"])), "ok")
+
+
+def vinted_active_items(page, uid):
+    w = v_api(page, "/api/v2/wardrobe/%s/items?page=1&per_page=100&order=relevance" % uid)
+    return [i for i in w.get("items") or [] if not (i.get("is_closed") or i.get("is_draft") or i.get("is_hidden"))]
+
+
+def job_vinted_import_all(page):
+    uid = vinted_login(page)
+    items = vinted_active_items(page, uid)
+    if not items:
+        log("Geen actieve artikelen gevonden op Vinted.", "warn")
+        return
+    log("%d actieve artikelen gevonden (verkochte en verborgen artikelen worden overgeslagen)." % len(items))
+    for it in items:
+        if JOB["cancel"]:
+            raise Stop()
+        try:
+            vinted_import_one(page, it["id"])
+        except Exception as e:
+            log(str(e), "warn")
+        time.sleep(1.5)
+
+
+def job_vinted_open(page):
+    vinted_login(page)
+    log("De browser is open en je bent ingelogd bij Vinted.", "ok")
+
+
+def vinted_delete(page, item_id):
+    gone = lambda: v_api(page, "/api/v2/item_upload/items/%s" % item_id).get("__status") in (404, 410)
+    if gone():
+        log("Oud artikel %s staat niet (meer) op Vinted; verwijderen overgeslagen." % item_id)
+        return
+    page.goto("%s/items/%s" % (VINTED, item_id))
+    if v_click(page, '[data-testid="item-delete-button"]', 15):
+        confirm = r"""(function(){const m=document.querySelector('[role=dialog],[class*="Dialog__dialog"],[class*="Modal"]');if(!m)return false;
+          const b=m.querySelector('[data-testid*="confirm"],[data-testid*="delete"]')||[...m.querySelectorAll('button')].find(x=>/^\s*(delete|verwijder|ja|yes|confirm|bevestig)/i.test(x.innerText||''));
+          if(!b)return false;b.click();return true;})()"""
+        if wait_for(lambda: page.eval(confirm), 8) is True:
+            log("Verwijderen van het oude artikel bevestigd.")
+        else:
+            log("Bevestig het verwijderen van het oude artikel zelf in de browser.", "action")
+    else:
+        log("Kon de verwijderknop niet vinden. Verwijder het oude artikel zelf in de browser, of klik op Overslaan.", "action")
+    JOB["state"] = "waiting"
+    res = wait_for(gone, 300, can_skip=True)
+    JOB["state"] = "running"
+    log("Oud artikel is verwijderd." if res is True else "Oud artikel staat er nog; ga toch verder met plaatsen.", "info" if res is True else "warn")
+
+
+def vinted_fill(page, ad):
+    """Vult het Vinted-formulier in. Klikt niet op uploaden."""
+    v = ad.get("vinted") or {}
+    page.goto(VINTED + "/items/new")
+    if wait_for(lambda: page.eval("!!document.getElementById('title')"), 20) is not True:
+        raise RuntimeError("Het Vinted-formulier is niet geladen.")
+    time.sleep(1.5)
+    done, missed = [], []
+    files = [os.path.join(PHOTOS, ad["id"], f) for f in ad.get("photos", [])]
+    files = [f for f in files if os.path.exists(f)]
+    photo_count = "document.querySelectorAll('[data-testid=\"media-upload-grid\"] img').length"
+    if files:
+        ok = False
+        try:
+            ok = page.set_files(files, '[data-testid="add-photos-input"]')
+        except Exception:
+            pass
+        if ok:
+            end = time.time() + 60
+            while time.time() < end and (page.try_eval(photo_count, 0) or 0) < len(files):
+                time.sleep(1)
+        (done if ok else missed).append("%d foto's" % len(files))
+    (done if v_type(page, "title", ad["title"]) else missed).append("titel")
+    (done if v_type(page, "description", ad.get("description", "")) else missed).append("beschrijving")
+
+    path = v.get("catalogPath") or []
+    ok = bool(path) and v_click(page, '[data-testid="catalog-select-dropdown-input"]')
+    for cid in path:
+        ok = ok and v_click(page, "#catalog-%s" % cid)
+    (done if ok else missed).append("categorie")
+    if not ok:
+        v_close_dropdown(page)
+    time.sleep(1.5)
+
+    if v.get("brandId") and v.get("brandTitle"):
+        ok = v_click(page, '[data-testid="brand-select-dropdown-input"]')
+        if ok and not page.try_eval("!!document.getElementById('brand-%s')" % v["brandId"], False) and v.get("brandTitle"):
+            v_type(page, "brand-search-input", v["brandTitle"])
+            time.sleep(1.5)
+        ok = ok and v_click(page, "#brand-%s" % v["brandId"], 5)
+        (done if ok else missed).append("merk")
+        v_close_dropdown(page)
+    for a in v.get("attributes") or []:
+        code, ids = a.get("code"), a.get("ids") or []
+        if not code or not ids:
+            continue
+        ok = v_click(page, '[data-testid^="category-%s-"][data-testid$="-input"]' % code, 5)
+        multi = "[...document.querySelectorAll('input[id^=\"%s-checkbox-\"]')]" % code
+        if ok and page.try_eval(multi + ".length", 0):
+            ok = v_sync(page, multi + ".filter(i=>i.checked).map(i=>i.id.split('-').pop())", "#" + code + "-%s", ids)
+        else:
+            for i in ids:
+                ok = ok and v_click(page, "#%s-%s" % (code, i), 5)
+        (done if ok else missed).append(code)
+        v_close_dropdown(page)
+    if v.get("colorIds"):
+        ok = v_click(page, '[data-testid="color-select-dropdown-input"]', 5)
+        ok = ok and v_sync(page, "[...document.querySelectorAll('[data-testid^=\"filter-grid-option-\"][aria-checked=\"true\"]')]"
+                                 ".map(e=>e.getAttribute('data-testid').split('-').pop())",
+                           '[data-testid="filter-grid-option-%s"]', v["colorIds"], mouse=True)
+        (done if ok else missed).append("kleur")
+        v_close_dropdown(page)
+
+    amount = (ad.get("price") or "").replace(".", "").replace("€", "").strip()
+    digits = re.sub(r"\D", "", amount)
+    price_ok = False
+    for text in (amount, amount.replace(",", ".")):
+        if v_type(page, "price", text):
+            page.try_eval("document.activeElement&&document.activeElement.blur()")
+            time.sleep(0.5)
+            shown = re.sub(r"\D", "", page.try_eval("document.getElementById('price').value", "") or "")
+            if shown and shown.rstrip("0") == digits.rstrip("0") or shown == digits:
+                price_ok = True
+                break
+    (done if price_ok else missed).append("prijs")
+    if v.get("packageSizeId"):
+        (done if v_click(page, "#package_type_selector_%s" % v["packageSizeId"], 5) else missed).append("pakketformaat")
+
+    got = page.try_eval("({t:document.getElementById('title').value,d:document.getElementById('description').value,n:%s})" % photo_count, {}) or {}
+    squash = lambda t: re.sub(r"\s+", "", t or "")
+    problems = []
+    if got.get("t", "").strip() != ad["title"].strip():
+        problems.append("titel wijkt af")
+    if squash(got.get("d")) != squash(ad.get("description")):
+        problems.append("beschrijving wijkt af")
+    if got.get("n", 0) != len(files):
+        problems.append("%s foto's in het formulier in plaats van %d" % (got.get("n", 0), len(files)))
+    page.try_eval("window.scrollTo(0,0)")
+    if done:
+        log("Ingevuld: %s." % ", ".join(done))
+    if missed:
+        log("Niet automatisch gelukt: %s. Vul dit zelf in." % ", ".join(missed), "warn")
+    if problems:
+        log("Nacontrole van het formulier: %s. Corrigeer dit in de browser voordat je plaatst." % "; ".join(problems), "warn")
+    return done, missed, not problems and not missed
+
+
+def job_vinted_repost(page, ad_id):
+    ad = get_ad(ad_id)
+    if not ad:
+        raise RuntimeError("Advertentie niet gevonden.")
+    log("Start met '%s' op Vinted." % ad["title"])
+    uid = vinted_login(page)
+    old_id = ad.get("mpItemId")
+    before = {str(i["id"]) for i in vinted_active_items(page, uid)}
+    if old_id:
+        vinted_delete(page, old_id)
+    _, _, verified = vinted_fill(page, get_ad(ad_id))
+    auto = load_settings()["autoPlace"]
+    if auto and not verified:
+        auto = False
+        log("Automatisch plaatsen overgeslagen omdat het formulier niet volledig klopt.", "warn")
+    if auto and v_click(page, '[data-testid="upload-form-save-button"]', 5):
+        log("Op 'Uploaden' geklikt. Wachten op bevestiging van Vinted...")
+    else:
+        auto = False
+        log("Controleer alles in de browser en klik zelf op 'Uploaden'. Het portaal wacht tot dat gelukt is.", "action")
+    JOB["state"] = "waiting"
+
+    def placed():
+        if "/items/new" in page.url():
+            return False
+        return bool({str(i["id"]) for i in vinted_active_items(page, uid)} - before - {old_id})
+
+    res = wait_for(placed, 60, can_skip=True) if auto else None
+    if auto and res is False:
+        log("Vinted heeft het artikel nog niet geplaatst (mogelijk een verplicht veld of een controle). "
+            "Open de browser, maak het formulier af en klik zelf op 'Uploaden'.", "action")
+    if res is not True and res != "skip":
+        res = wait_for(placed, 1200, can_skip=True)
+    JOB["state"] = "running"
+    if res is not True:
+        log("Niet gezien dat het artikel is geplaatst.", "warn")
+        return
+    new = [i for i in vinted_active_items(page, uid) if str(i["id"]) not in before and str(i["id"]) != old_id]
+    match = next((i for i in new if (i.get("title") or "").strip() == ad["title"].strip()), new[0] if new else None)
+    new_id = str(match["id"]) if match else ""
+    update_ad(ad_id, mpItemId=new_id, mpUrl=("%s/items/%s" % (VINTED, new_id)) if new_id else "", lastPosted=now())
+    add_history(ad_id, "Herplaatst op Vinted" if old_id else "Geplaatst op Vinted")
+    log("Geplaatst op Vinted als %s." % new_id if new_id else "Geplaatst, maar het artikelnummer kon niet worden uitgelezen.", "ok" if new_id else "warn")
 
 
 # ---------------------------------------------------------------- webserver
@@ -963,8 +1280,15 @@ class Handler(BaseHTTPRequestHandler):
                 delete_ad(m.group(1))
                 return self.send_json({"ok": True})
             if m and m.group(2) == "repost":
-                ad = get_ad(m.group(1))
-                start_job("Herplaatsen: %s" % (ad or {}).get("title", ""), job_repost, m.group(1))
+                ad = get_ad(m.group(1)) or {}
+                if ad.get("site") == "vinted":
+                    start_job("Herplaatsen op Vinted: %s" % ad.get("title", ""), job_vinted_repost, m.group(1), host="vinted.nl")
+                else:
+                    start_job("Herplaatsen: %s" % ad.get("title", ""), job_repost, m.group(1))
+            elif path == "/api/vinted/import-all":
+                start_job("Vinted-artikelen importeren", job_vinted_import_all, host="vinted.nl")
+            elif path == "/api/vinted/open":
+                start_job("Vinted openen", job_vinted_open, host="vinted.nl")
             elif path == "/api/import":
                 start_job("Importeren", job_import, (body.get("url") or "").strip())
             elif path == "/api/import-all":

@@ -1,6 +1,6 @@
-# Marktplaats-portaal
+# Advertentieportaal (Marktplaats en Vinted)
 
-Lokaal portaal om je eigen Marktplaats-advertenties te bewaren, te bewerken en met één knop
+Lokaal portaal om je eigen Marktplaats-advertenties en Vinted-artikelen te bewaren, te bewerken en met één knop
 halfautomatisch te herplaatsen (oude advertentie verwijderen, nieuwe klaarzetten).
 
 - Bewaart titel, beschrijving, prijs, categorie, kenmerken en foto's lokaal in `data/`.
@@ -18,6 +18,15 @@ halfautomatisch te herplaatsen (oude advertentie verwijderen, nieuwe klaarzetten
 
 > **Let op:** Marktplaats kan accounts blokkeren voor het herhaaldelijk verwijderen en opnieuw
 > plaatsen van advertenties. Gebruik dit met mate en op eigen risico.
+
+## Vinted
+
+Het portaal heeft een apart tabblad **Vinted**. Daar importeer je de actieve artikelen van je
+Vinted-account (titel, beschrijving, prijs, categorie, merk, staat, kleuren, materiaal, pakketformaat
+en foto's) en herplaats je ze met één knop: het oude artikel wordt verwijderd en opnieuw geüpload.
+Inloggen bij Vinted doe je zelf in de browser van het portaal (tabblad Vinted). Vinted gebruikt
+botdetectie; het portaal omzeilt die niet. Krijg je een controle te zien, dan los je die zelf op.
+Ook Vinted kan accounts beperken bij het herhaaldelijk verwijderen en opnieuw plaatsen.
 
 ## Variant 1: Docker (eigen browser in de container)
 
