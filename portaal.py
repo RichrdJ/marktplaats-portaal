@@ -78,7 +78,7 @@ def add_history(ad_id, text):
 
 
 SETTINGS_FILE = os.path.join(DATA, "settings.json")
-DEFAULT_SETTINGS = {"autoPlace": False}
+DEFAULT_SETTINGS = {"autoPlace": True}
 
 
 def load_settings():
