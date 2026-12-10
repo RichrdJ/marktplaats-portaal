@@ -1,21 +1,18 @@
 # Docker Swarm-stack. Uitrollen:
-#   PORTAAL_PASSWORD='kies-een-wachtwoord' docker stack deploy -c docker-stack.yml --with-registry-auth marktplaats
-# Portaal: http://<server>:4848   Browser bekijken: http://<server>:4849/vnc.html
+#   docker stack deploy -c docker-stack.yml marktplaats
+# Portaal: http://<server>:4848  (de eerste keer kies je daar een wachtwoord)
 version: "3.8"
 
 services:
   portaal:
     image: ghcr.io/richrdj/marktplaats-portaal:latest
     environment:
-      # Verplicht: in een stack zijn de poorten vanaf het hele netwerk bereikbaar.
-      # Beveiligt het portaal (gebruikersnaam maakt niet uit) en de meekijkpagina (eerste 8 tekens).
-      PORTAAL_PASSWORD: "${PORTAAL_PASSWORD:?Zet PORTAAL_PASSWORD voordat je de stack uitrolt}"
-      PORTAAL_ALLOWED_HOSTS: "*"
+      PORTAAL_ALLOWED_HOSTS: "*"   # benaderbaar via elke hostnaam/elk IP-adres van de server
     ports:
       - "4848:4848"   # portaal
-      - "4849:4849"   # browser bekijken (noVNC)
+      - "4849:4849"   # browser bekijken (noVNC), opent via de knop in het portaal
     volumes:
-      - portaal-data:/app/data   # advertenties, foto's en het ingelogde browserprofiel
+      - portaal-data:/app/data   # advertenties, foto's, portaalwachtwoord en het ingelogde browserprofiel
     deploy:
       replicas: 1                # nooit meer dan 1: de data en de browser zijn niet deelbaar
       restart_policy:

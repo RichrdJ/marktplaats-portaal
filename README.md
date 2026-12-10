@@ -22,21 +22,25 @@ via een webpagina (noVNC); je eigen browser wordt niet aangestuurd.
 ### Docker Swarm (stack)
 
 ```bash
-PORTAAL_PASSWORD='kies-een-wachtwoord' docker stack deploy -c docker-stack.yml --with-registry-auth marktplaats
+docker stack deploy -c docker-stack.yml marktplaats
 ```
 
 - Portaal: `http://<server>:4848`
-- Browser in de container: `http://<server>:4849/vnc.html?autoconnect=1&resize=scale`
-  (ook via de knop **Browser bekijken** in het portaal)
+- Browser in de container: via de knop **Browser bekijken** in het portaal (poort 4849)
 
-In een stack zijn de poorten vanaf het hele netwerk bereikbaar, daarom is `PORTAAL_PASSWORD`
-verplicht. Het portaal vraagt om dat wachtwoord (gebruikersnaam maakt niet uit) en de meekijkpagina
-ook (VNC gebruikt alleen de eerste 8 tekens). De verbinding is niet versleuteld: gebruik dit alleen
-op je eigen netwerk of achter een VPN/reverse proxy met HTTPS.
+**Inloggen regel je in het portaal zelf, niet in het stack-bestand.** Bij het eerste bezoek kies je
+een wachtwoord; daarna vraagt het portaal erom. Het wachtwoord wordt versleuteld (PBKDF2) bewaard
+in het datavolume. Vergeten? Verwijder `auth.json` uit het datavolume en kies een nieuw wachtwoord.
+De meekijkpagina heeft een eigen willekeurig wachtwoord per containerstart, dat het portaal
+automatisch meegeeft aan wie is ingelogd.
+
+Open het portaal direct na het uitrollen om het wachtwoord in te stellen: tot dat moment kan
+iedereen op het netwerk dat doen. De verbinding is niet versleuteld (HTTP): gebruik dit alleen op
+je eigen netwerk of achter een VPN/reverse proxy met HTTPS.
 
 Staat het image op GitHub nog op privé, log dan op de server eerst in met `docker login ghcr.io`
-(GitHub-gebruikersnaam en een token met `read:packages`), of zet het pakket op openbaar via
-GitHub → Packages → marktplaats-portaal → Package settings.
+en voeg `--with-registry-auth` toe, of zet het pakket op openbaar via GitHub → Packages →
+marktplaats-portaal → Package settings.
 
 ### Docker Compose (één machine)
 
@@ -47,7 +51,8 @@ docker compose up -d --build
 - Portaal: http://localhost:4848
 - Browser in de container: http://localhost:4849/vnc.html?autoconnect=1&resize=scale
 
-Met Compose staan de poorten alleen open op de machine zelf (`127.0.0.1`).
+Met Compose staan de poorten alleen open op de machine zelf (`127.0.0.1`). Ook hier kies je bij
+het eerste bezoek een wachtwoord in het portaal.
 
 Eerste keer (beide varianten): klik in het portaal op **Chrome openen / inloggen**, open
 **Browser bekijken** en log daar in bij Marktplaats. De login blijft bewaard in het datavolume.
@@ -68,7 +73,7 @@ Het portaal opent een apart Chrome-venster met een eigen profiel (`data/chrome-p
 | --- | --- | --- |
 | `PORTAAL_PORT` | `8765` (Docker: `4848`) | Poort van het portaal |
 | `PORTAAL_VNC_PORT` | Docker: `4849` | Poort van de meekijkpagina |
-| `PORTAAL_PASSWORD` | leeg | Wachtwoord voor portaal en meekijkpagina |
+| `PORTAAL_AUTH` | automatisch | `1` = inloggen in het portaal ook verplicht bij lokaal gebruik (in Docker altijd aan) |
 | `PORTAAL_HOST` | `127.0.0.1` | Adres waarop het portaal luistert |
 | `PORTAAL_ALLOWED_HOSTS` | leeg | Extra hostnamen/IP-adressen waarop het portaal benaderd mag worden (`*` = alle) |
 | `PORTAAL_CHROME` | Google Chrome op macOS | Pad naar Chrome/Chromium |

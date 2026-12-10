@@ -5,7 +5,7 @@ Geen extra installaties nodig: alleen Python 3 en Google Chrome.
 Het portaal stuurt een apart Chrome-venster aan (eigen profiel in data/chrome-profile)
 waarin je zelf inlogt. Wachtwoorden worden nergens door het portaal opgeslagen of ingevuld.
 """
-import base64, hmac, json, os, re, shutil, socket, struct, subprocess, sys, threading, time, uuid
+import base64, hashlib, hmac, json, os, re, shutil, socket, struct, subprocess, sys, threading, time, uuid
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -18,7 +18,12 @@ PROFILE = os.environ.get("PORTAAL_PROFILE") or os.path.join(DATA, "chrome-profil
 HOST = os.environ.get("PORTAAL_HOST", "127.0.0.1")
 # Hostnamen waarop het portaal mag worden benaderd (bijv. de naam of het IP-adres van je server).
 ALLOWED_HOSTS = {"localhost", "127.0.0.1"} | {h.strip() for h in os.environ.get("PORTAAL_ALLOWED_HOSTS", "").split(",") if h.strip()}
-PASSWORD = os.environ.get("PORTAAL_PASSWORD", "")  # indien gezet: inloggen vereist (gebruikersnaam maakt niet uit)
+# Inloggen via de webpagina is verplicht zodra het portaal vanaf het netwerk bereikbaar is (zoals in Docker).
+AUTH_REQUIRED = os.environ.get("PORTAAL_AUTH", "") == "1" or HOST not in ("127.0.0.1", "localhost")
+AUTH_FILE = os.path.join(DATA, "auth.json")
+VNC_PASSWORD = os.environ.get("PORTAAL_VNC_PASSWORD", "")  # willekeurig per containerstart, alleen zichtbaar na inloggen
+SESSIONS = {}  # token -> verloopt (tijdstip)
+SESSION_DAYS = 30
 CHROME_FLAGS = os.environ.get("PORTAAL_CHROME_FLAGS", "").split()
 VNC_PORT = os.environ.get("PORTAAL_VNC_PORT", "")  # gezet in de Docker-versie: poort van de meekijkpagina
 PORT = int(os.environ.get("PORTAAL_PORT", "8765"))
@@ -123,6 +128,42 @@ def delete_ad(ad_id):
     with lock:
         save_ads([a for a in load_ads() if a["id"] != ad_id])
         shutil.rmtree(os.path.join(PHOTOS, ad_id), ignore_errors=True)
+
+
+# ---------------------------------------------------------------- inloggen op het portaal
+def pw_hash(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200000).hex()
+
+
+def auth_configured():
+    return os.path.exists(AUTH_FILE)
+
+
+def auth_set(password):
+    salt = os.urandom(16).hex()
+    tmp = AUTH_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"salt": salt, "hash": pw_hash(password, salt)}, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, AUTH_FILE)
+
+
+def auth_check(password):
+    try:
+        with open(AUTH_FILE) as f:
+            a = json.load(f)
+        return hmac.compare_digest(pw_hash(password, a["salt"]), a["hash"])
+    except Exception:
+        return False
+
+
+def new_session():
+    token = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+    with lock:
+        for t in [t for t, exp in SESSIONS.items() if exp < time.time()]:
+            SESSIONS.pop(t, None)
+        SESSIONS[token] = time.time() + SESSION_DAYS * 86400
+    return token
 
 
 # ---------------------------------------------------------------- Chrome (DevTools-protocol)
@@ -751,37 +792,72 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def local_only(self):
-        """Toegangscontrole: toegestane hostnaam, geen verzoeken vanaf andere websites, en zo nodig wachtwoord."""
+    def session_token(self):
+        m = re.search(r"(?:^|;\s*)portaal_session=([A-Za-z0-9_-]+)", self.headers.get("Cookie") or "")
+        return m.group(1) if m else ""
+
+    def logged_in(self):
+        return SESSIONS.get(self.session_token(), 0) > time.time()
+
+    def origin_ok(self):
+        """Toegestane hostnaam, en geen verzoeken vanaf andere websites."""
         host = (self.headers.get("Host") or "").split(":")[0]
         origin = self.headers.get("Origin")
-        if not (("*" in ALLOWED_HOSTS or host in ALLOWED_HOSTS) and (not origin or urlparse(origin).hostname == host)):
+        ok = ("*" in ALLOWED_HOSTS or host in ALLOWED_HOSTS) and (not origin or urlparse(origin).hostname == host)
+        if not ok:
             self.send_json({"error": "Geen toegang vanaf dit adres."}, 403)
+        return ok
+
+    def allowed(self):
+        if not self.origin_ok():
             return False
-        if PASSWORD:
-            given = ""
-            auth = self.headers.get("Authorization") or ""
-            if auth.startswith("Basic "):
-                try:
-                    given = base64.b64decode(auth[6:]).decode("utf-8", "replace").split(":", 1)[-1]
-                except Exception:
-                    pass
-            if not hmac.compare_digest(given.encode(), PASSWORD.encode()):
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Basic realm="Marktplaats-portaal", charset="UTF-8"')
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return False
+        if AUTH_REQUIRED and not self.logged_in():
+            self.send_json({"error": "Niet ingelogd.", "auth": True}, 401)
+            return False
         return True
 
+    def send_session(self, token, max_age):
+        body = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Set-Cookie", "portaal_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d" % (token, max_age))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_auth(self, path, body):
+        """Wachtwoord instellen (alleen de eerste keer), inloggen en uitloggen."""
+        pw = body.get("password") or ""
+        if path == "/api/auth/setup":
+            with lock:
+                if auth_configured():
+                    return self.send_json({"error": "Er is al een wachtwoord ingesteld."}, 400)
+                if len(pw) < 8:
+                    return self.send_json({"error": "Kies een wachtwoord van minstens 8 tekens."}, 400)
+                auth_set(pw)
+            return self.send_session(new_session(), SESSION_DAYS * 86400)
+        if path == "/api/auth/login":
+            if not auth_check(pw):
+                time.sleep(1.5)  # remt raden af
+                return self.send_json({"error": "Onjuist wachtwoord."}, 401)
+            return self.send_session(new_session(), SESSION_DAYS * 86400)
+        if path == "/api/auth/logout":
+            SESSIONS.pop(self.session_token(), None)
+            return self.send_session("", 0)
+        self.send_json({"error": "Niet gevonden"}, 404)
+
     def do_GET(self):
-        if not self.local_only():
-            return
         path = urlparse(self.path).path
         if path == "/":
-            return self.send_file(os.path.join(ROOT, "static", "index.html"), "text/html; charset=utf-8")
+            return self.origin_ok() and self.send_file(os.path.join(ROOT, "static", "index.html"), "text/html; charset=utf-8")
+        if path == "/api/auth":
+            return self.origin_ok() and self.send_json({"required": AUTH_REQUIRED, "configured": auth_configured(),
+                                                        "loggedIn": self.logged_in()})
+        if not self.allowed():
+            return
         if path == "/api/state":
-            return self.send_json({"ads": load_ads(), "job": JOB, "chrome": chrome_running(), "vncPort": VNC_PORT})
+            return self.send_json({"ads": load_ads(), "job": JOB, "chrome": chrome_running(), "vncPort": VNC_PORT,
+                                   "vncPassword": VNC_PASSWORD, "auth": AUTH_REQUIRED})
         m = re.match(r"^/photos/([a-f0-9]{12})/([A-Za-z0-9._-]+)$", path)
         if m:
             fp = os.path.join(PHOTOS, m.group(1), m.group(2))
@@ -791,12 +867,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "Niet gevonden"}, 404)
 
     def do_POST(self):
-        if not self.local_only():
-            return
         path = urlparse(self.path).path
         n = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads(self.rfile.read(n).decode() or "{}") if n else {}
+            if path.startswith("/api/auth/"):
+                return self.origin_ok() and self.handle_auth(path, body)
+            if not self.allowed():
+                return
             m = re.match(r"^/api/ads/([a-f0-9]{12})/(repost|delete)$", path)
             if path == "/api/ads":
                 if not (body.get("title") or "").strip():
@@ -828,8 +906,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if HOST not in ("127.0.0.1", "localhost") and not PASSWORD:
-        print("WAARSCHUWING: het portaal is bereikbaar vanaf het netwerk zonder wachtwoord. Zet PORTAAL_PASSWORD.", flush=True)
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     print("Marktplaats-portaal draait op http://localhost:%d  (stoppen: Ctrl+C)" % PORT, flush=True)
     if "--open" in sys.argv:

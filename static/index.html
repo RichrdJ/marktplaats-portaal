@@ -8,6 +8,7 @@
 :root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1b;--mute:#6b6a66;--line:#e2e0da;--accent:#e8590c;--accent-ink:#fff;--ok:#2b8a3e;--warn:#b7791f;--err:#c92a2a;--soft:#f0eee9}
 @media (prefers-color-scheme:dark){:root{--bg:#161615;--card:#1f1f1d;--ink:#eceae5;--mute:#9c9a94;--line:#33322f;--accent:#ff7a33;--accent-ink:#1a1a18;--ok:#69db7c;--warn:#f0b866;--err:#ff8787;--soft:#2a2927}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:18px 24px;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:5}
 h1{font-size:18px;margin:0;margin-right:auto;letter-spacing:-.01em}
@@ -41,6 +42,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
 dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);padding:0;width:min(640px,calc(100vw - 32px))}
 dialog::backdrop{background:rgba(0,0,0,.45)}
 form{padding:20px;display:grid;gap:12px}
+#auth{width:min(400px,calc(100vw - 32px))}
 #ask{width:min(460px,calc(100vw - 32px))}
 form h2{margin:0;font-size:17px}
 label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
@@ -65,6 +67,7 @@ textarea{min-height:160px;resize:vertical}
   <a id="btnVnc" target="_blank" rel="noopener" hidden><button type="button">Browser bekijken</button></a>
   <button id="btnImport">Importeren</button>
   <button class="primary" id="btnNew">Nieuwe advertentie</button>
+  <button id="btnLogout" hidden>Uitloggen</button>
 </header>
 <main>
   <div id="job"></div>
@@ -100,6 +103,17 @@ textarea{min-height:160px;resize:vertical}
   </form>
 </dialog>
 
+<dialog id="auth">
+  <form id="authFrm">
+    <h2 id="authTitle">Inloggen</h2>
+    <div id="authMsg" style="color:var(--mute);font-size:14px"></div>
+    <label>Wachtwoord<input type="password" id="authPw" autocomplete="current-password" required></label>
+    <label id="authPw2Wrap" hidden>Herhaal wachtwoord<input type="password" id="authPw2" autocomplete="new-password"></label>
+    <div id="authErr" style="color:var(--err);font-size:14px"></div>
+    <div class="foot"><button class="primary" type="submit" id="authBtn">Inloggen</button></div>
+  </form>
+</dialog>
+
 <dialog id="ask">
   <form method="dialog" id="askFrm">
     <div id="askMsg" style="white-space:pre-wrap"></div>
@@ -130,12 +144,14 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const busy=()=>['running','waiting'].includes(state.job.state);
 async function api(path,body){
   const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
-  const j=await r.json(); if(j.error) ask(j.error,{noCancel:true}); await refresh(); return j;
+  const j=await r.json(); if(r.status===401){ showAuth(); return j; }
+  if(j.error) ask(j.error,{noCancel:true}); await refresh(); return j;
 }
 function fmtDate(s){ if(!s) return ''; const d=new Date(s); return d.toLocaleDateString('nl-NL',{day:'numeric',month:'short'})+' '+d.toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'}); }
 function render(){
   $('#dot').className='dot'+(state.chrome?' on':'');
-  if(state.vncPort){ const a=$('#btnVnc'); a.hidden=false; a.href=`http://${location.hostname}:${state.vncPort}/vnc.html?autoconnect=1&resize=scale`; }
+  if(state.vncPort){ const a=$('#btnVnc'); a.hidden=false; a.href=`http://${location.hostname}:${state.vncPort}/vnc.html?autoconnect=1&resize=scale`+(state.vncPassword?`#password=${encodeURIComponent(state.vncPassword)}`:''); }
+  $('#btnLogout').hidden=!state.auth;
   $('#chromeTxt').textContent=state.chrome?'Chrome gekoppeld':'Chrome niet gestart';
   const j=state.job;
   if(j.state==='idle'){ $('#job').innerHTML=''; }
@@ -158,8 +174,28 @@ function render(){
   }).join(''):'<div class="empty">Nog geen advertenties. Maak er een aan, of importeer een bestaande advertentie via zijn Marktplaats-link.</div>';
 }
 let lastTxt='';
-async function refresh(){ try{ const txt=await (await fetch('/api/state')).text(); if(txt===lastTxt) return; lastTxt=txt; state=JSON.parse(txt); render(); }catch(e){} }
-setInterval(()=>{ if(!$('#dlg').open&&!$('#ask').open) refresh(); },1500); refresh();
+async function showAuth(){
+  const d=$('#auth'); if(d.open) return;
+  const a=await (await fetch('/api/auth')).json(); if(!a.required||a.loggedIn) return;
+  const setup=!a.configured;
+  $('#authTitle').textContent=setup?'Wachtwoord instellen':'Inloggen';
+  $('#authMsg').textContent=setup?'Eerste keer: kies een wachtwoord voor dit portaal (minstens 8 tekens).':'';
+  $('#authBtn').textContent=setup?'Instellen':'Inloggen'; $('#authPw2Wrap').hidden=!setup;
+  $('#authPw').autocomplete=setup?'new-password':'current-password';
+  $('#authErr').textContent=''; $('#authPw').value=''; $('#authPw2').value='';
+  d.oncancel=e=>e.preventDefault();
+  $('#authFrm').onsubmit=async e=>{
+    e.preventDefault(); const pw=$('#authPw').value;
+    if(setup&&pw!==$('#authPw2').value){ $('#authErr').textContent='De wachtwoorden zijn niet gelijk.'; return; }
+    const r=await fetch(setup?'/api/auth/setup':'/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw})});
+    const j=await r.json(); if(j.error){ $('#authErr').textContent=j.error; return; }
+    d.close(); lastTxt=''; refresh();
+  };
+  d.showModal(); $('#authPw').focus();
+}
+$('#btnLogout').onclick=async()=>{ await fetch('/api/auth/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}); state.ads=[]; lastTxt=''; render(); showAuth(); };
+async function refresh(){ try{ const resp=await fetch('/api/state'); if(resp.status===401){ showAuth(); return; } const txt=await resp.text(); if(txt===lastTxt) return; lastTxt=txt; state=JSON.parse(txt); render(); }catch(e){} }
+setInterval(()=>{ if(!$('#dlg').open&&!$('#ask').open&&!$('#auth').open) refresh(); },1500); refresh();
 
 function drawThumbs(){
   $('#thumbs').innerHTML=photos.map((p,i)=>`<div><img src="${p.file?`/photos/${editing}/${encodeURIComponent(p.file)}`:p.data}" alt=""><button type="button" data-rm="${i}" title="Verwijderen">×</button></div>`).join('');
