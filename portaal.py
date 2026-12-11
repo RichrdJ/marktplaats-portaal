@@ -9,7 +9,7 @@ import base64, hashlib, hmac, json, os, re, shutil, socket, struct, subprocess, 
 import urllib.request
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(ROOT, "data")
@@ -36,7 +36,7 @@ ITEM_RE = re.compile(r"\b([am]\d{8,})\b")
 
 os.makedirs(PHOTOS, exist_ok=True)
 lock = threading.RLock()
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 LOG_FILE = os.path.join(DATA, "log.jsonl")
 
 
@@ -120,7 +120,8 @@ def upsert_ad(body):
             ad = {"id": uuid.uuid4().hex[:12], "created": now(), "photos": [], "history": []}
             ads.append(ad)
         for k in ("title", "description", "price", "priceType", "category", "mpUrl",
-                  "categoryIds", "bucketId", "attributes", "deliveryMethod", "buyNow", "site", "vinted", "tweakers"):
+                  "categoryIds", "bucketId", "attributes", "deliveryMethod", "buyNow", "site", "vinted", "tweakers",
+                  "hints", "categoryGuess"):
             if k in body:
                 ad[k] = (body[k] or "").strip() if isinstance(body[k], str) else body[k]
         if ad.get("site") == "vinted":
@@ -152,6 +153,7 @@ def upsert_ad(body):
             ad["photos"] = keep
         ad["updated"] = now()
         save_ads(ads)
+        learn_category(ad)
         return ad
 
 
@@ -307,7 +309,7 @@ def ensure_chrome(url=MP + "/"):
 class Page:
     """Eén tabblad in het portaal-Chrome."""
 
-    def __init__(self, host="marktplaats.nl"):
+    def __init__(self, host="marktplaats.nl", front=True):
         ensure_chrome()
         pages = [t for t in cdp_http("/json") if t.get("type") == "page"]
         target = next((t for t in pages if host in t.get("url", "")), None)
@@ -322,7 +324,8 @@ class Page:
             self.cmd("Page.handleJavaScriptDialog", {"accept": True})
         except RuntimeError:
             pass
-        self.cmd("Page.bringToFront")
+        if front:  # opzoekwerk voor het formulier laat het tabblad waar het is
+            self.cmd("Page.bringToFront")
 
     def cmd(self, method, params=None):
         self.n += 1
@@ -770,6 +773,11 @@ def open_form(page, ad):
     JOB["state"] = "running"
     if not ok:
         raise RuntimeError("Formulier niet bereikt binnen 10 minuten.")
+    # De gekozen categorie onthouden, zodat de volgende keer niets meer gekozen hoeft te worden.
+    c = page.try_eval("((window.__CONFIG__||{}).reactData||{}).category", None) or {}
+    if str(c.get("l1Id") or "").isdigit() and str(c.get("l2Id") or "").isdigit():
+        update_ad(ad["id"], categoryIds=[int(c["l1Id"]), int(c["l2Id"])], bucketId=str(c.get("bucketId") or ""),
+                  category=ad.get("category") or " > ".join(n for n in (c.get("l1Name"), c.get("l2Name")) if n))
     return True
 
 
@@ -797,6 +805,52 @@ def pick_in_dialog(page, field_id, value):
     finally:  # het venster mag nooit open blijven staan
         page.try_eval("(d=>{const b=d&&d.querySelector('button[aria-label=\"Close\"],button[aria-label=\"Sluiten\"]');if(b)b.click();})(%s)" % PICKER)
         time.sleep(0.4)
+
+
+# Welke kenmerken er nu in het plaatsformulier zijn ingevuld, met de naam en of Marktplaats ze verplicht stelt.
+MP_ATTR_STATE_JS = r"""(function(){
+ const defs=((((window.__CONFIG__||{}).reactData||{}).attributeDetails||{}).attributes)||{}, info={};
+ for(const kind of ['singleSelect','multiSelect','text','numeric','boolean']) for(const a of defs[kind]||[]) info[a.key]={label:a.label||a.key,mandatory:!!a.mandatory};
+ const out=[], add=(e,kind,key,value,text)=>out.push({id:e.id,kind,key,value,text,label:(info[key]||{}).label||key,mandatory:!!(info[key]||{}).mandatory});
+ for(const e of document.querySelectorAll('[id^="singleSelectAttribute["],[id^="textAttribute["],[id^="numericAttribute["]')){
+  const m=e.id.match(/^(\w+)Attribute\[(.+)\]$/); if(!m||!e.value) continue;
+  add(e,m[1],m[2],e.value,e.tagName==='SELECT'?(((e.selectedOptions[0]||{}).text||e.value).trim()):e.value);}
+ for(const e of document.querySelectorAll('input[id^="multiSelectAttribute["]')){
+  const m=e.id.match(/^multiSelectAttribute\[(.+?)\]-(.+)$/); if(m&&e.checked) add(e,'multiSelect',m[1],m[2],m[2]);}
+ return out;})()"""
+
+
+def mp_sync_attributes(page, ad):
+    """Marktplaats vult op basis van de titel zelf kenmerken in. Wat in de advertentie staat gaat voor: een overschreven waarde
+    wordt hersteld. Wat er niet in stond wordt weer leeggemaakt waar het formulier dat toelaat (tekst en vinkjes); een keuzelijst
+    kan op Marktplaats niet terug naar leeg, dus dat wordt alleen gemeld."""
+    wanted = {a.get("key"): [str(v) for v in a.get("values") or []] for a in ad.get("attributes") or [] if a.get("values")}
+    uncheck = "(e=>!!e&&e.checked&&(e.click(),true))(document.getElementById(%s))"
+    for f in page.try_eval(MP_ATTR_STATE_JS, []) or []:
+        fid, want = json.dumps(f["id"]), wanted.get(f["key"])
+        if want is not None:
+            if f["kind"] == "singleSelect" and f["value"] not in want and f["text"] not in want:
+                page.try_eval("__pf.setSelect(%s,%s)" % (fid, json.dumps(want[0])))
+            elif f["kind"] == "multiSelect" and f["value"] not in want:
+                page.try_eval(uncheck % fid)
+            continue
+        if f["mandatory"]:
+            log("Marktplaats heeft zelf '%s: %s' ingevuld (verplicht veld). Dat stond niet in je advertentie; pas het zo nodig aan op Marktplaats."
+                % (f["label"], f["text"]), "warn")
+            continue
+        if f["kind"] == "singleSelect":
+            page.try_eval("__pf.setSelect(%s,'')" % fid)
+        elif f["kind"] == "multiSelect":
+            page.try_eval(uncheck % fid)
+        elif page.try_eval("__pf.focusId(%s)" % fid, False):
+            for t in ("keyDown", "keyUp"):
+                page.cmd("Input.dispatchKeyEvent", {"type": t, "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+        time.sleep(0.3)
+        if page.try_eval("(e=>!!e&&(e.type==='checkbox'?e.checked:!!e.value))(document.getElementById(%s))" % fid, True):
+            log("Marktplaats heeft zelf '%s: %s' ingevuld op basis van de titel. Dat staat niet in je advertentie in het portaal en is "
+                "in het formulier niet leeg te maken; kies bij Bewerken zelf een waarde als je iets anders wilt." % (f["label"], f["text"]))
+        else:
+            log("Marktplaats had zelf '%s: %s' ingevuld; dat stond niet in je advertentie en is weer weggehaald." % (f["label"], f["text"]))
 
 
 def fill_form(page, ad):
@@ -838,6 +892,14 @@ def fill_form(page, ad):
                 page.cmd("Input.insertText", {"text": vals[0]})
                 time.sleep(0.4)
                 ok = bool(page.try_eval("document.getElementById(%s).value" % json.dumps("textAttribute[%s]" % key), ""))
+        elif a.get("type") in ("NUMERIC", "NUMBER"):
+            fid = json.dumps("numericAttribute[%s]" % key)
+            if page.try_eval("__pf.focusId(%s)" % fid, False):
+                page.cmd("Input.insertText", {"text": str(vals[0])})
+                time.sleep(0.4)
+                ok = (page.try_eval("document.getElementById(%s).value" % fid, "") or "").strip() == str(vals[0]).strip()
+        elif a.get("type") == "BOOLEAN":
+            ok = str(vals[0]).lower() not in ("true", "1", "ja") or bool(page.try_eval("__pf.check(%s)" % json.dumps("booleanAttribute[%s]" % key), False))
         if not ok:
             attr_missed.append("%s: %s" % (a.get("label") or key, ", ".join(vals)))
     if ad.get("attributes"):
@@ -856,7 +918,7 @@ def fill_form(page, ad):
             (done if page.type_into("price", fmt_price(ad["price"])) else missed).append("prijs")
     else:
         missed.append("prijstype (%s)" % ptype)
-    if ad.get("buyNow", True) and ptype == "FIXED":
+    if ad.get("buyNow", True) and ptype == "FIXED" and ad.get("deliveryMethod") != "Ophalen":  # Direct Kopen kan alleen met verzenden
         time.sleep(0.5)
         page.try_eval("__pf.check('syi-buy-now-switch-input')")
         time.sleep(0.5)
@@ -874,6 +936,8 @@ def fill_form(page, ad):
         end = time.time() + 25
         while time.time() < end and (page.try_eval(count_js, 0) or 0) < len(files):
             time.sleep(1)
+    time.sleep(2)  # voorstellen van Marktplaats bij de titel laten binnenkomen
+    mp_sync_attributes(page, ad)
     squash = lambda t: re.sub(r"\s+", "", t or "")
     got = page.try_eval("""({t:(document.getElementById('title_nl-NL')||{}).value||'',
         d:(document.getElementById('DescriptionEditor_nl-NL')||{}).innerText||'',n:%s})""" % count_js, {}) or {}
@@ -902,6 +966,9 @@ def job_repost(page, ad_id):
         raise RuntimeError("Advertentie niet gevonden.")
     log("Start met '%s'." % ad["title"])
     old_id = ad.get("mpItemId") or ""
+    if ad.get("categoryGuess") and not old_id:
+        raise RuntimeError("De categorie '%s' is een voorstel van Marktplaats bij de titel. Controleer die eerst: open Bewerken en klik op Opslaan."
+                           % (ad.get("category") or ""))
     if old_id:
         countdown()
     ensure_login(page)
@@ -925,6 +992,15 @@ def job_repost(page, ad_id):
         elif old_id:
             log("Oude advertentie %s staat niet meer op Marktplaats; er wordt alleen een nieuwe geplaatst." % old_id)
             old_id = ""
+    elif not old_id:
+        # Een concept zet nooit een tweede advertentie naast een bestaande met dezelfde titel: dan alleen koppelen.
+        taken = {a.get("mpItemId") for a in load_ads() if a["id"] != ad_id}
+        same = [i for i, t in ads if norm_title(t) == title and i not in taken]
+        if same:
+            update_ad(ad_id, mpItemId=same[0], mpUrl=MP + "/seller/view/" + same[0])
+            log("Deze advertentie staat al op Marktplaats (nummer %s) en is nu gekoppeld; er is niets nieuws geplaatst. "
+                "Met Herplaatsen vervang je hem." % same[0], "ok")
+            return
     before = {i for i, _ in ads} - {old_id}
     if old_id and remove_old(page, old_id):
         # Staat nu niet meer op Marktplaats, ook als het plaatsen straks niet lukt. 'wasLive' onthoudt dat hij er
@@ -989,7 +1065,8 @@ def job_repost(page, ad_id):
         log("Niet gezien dat de advertentie is geplaatst.", "warn")
         return
     new_id = found["id"]
-    update_ad(ad_id, mpItemId=new_id, mpUrl=MP + "/seller/view/" + new_id, lastPosted=now())
+    update_ad(ad_id, mpItemId=new_id, mpUrl=MP + "/seller/view/" + new_id, lastPosted=now(), categoryGuess=False)
+    learn_category(get_ad(ad_id))  # geplaatst met deze categorie: die keuze geldt voortaan voor kopieën uit dezelfde broncategorie
     add_history(ad_id, "Herplaatst" if ad.get("mpItemId") else "Geplaatst")
     log("Geplaatst als %s." % new_id, "ok")
 
@@ -1135,11 +1212,28 @@ def v_type(page, element_id, text):
     return True
 
 
+def v_grid_pick(page, code, option_id):
+    """Klikt een keuze aan in een veld met tegels. Staat de keuze onder een ander tabblad (S/M/L, EU, UK ...), dan de tabbladen langs."""
+    option = '[data-testid^="%s-group-"][data-testid$="-grid-option-%s"]' % (code, option_id)
+    if v_click(page, option, 1.5, mouse=True):
+        return True
+    tabs = "[...document.querySelectorAll('[data-testid=\"%s-grid-chips\"] button')]" % code
+    for n in range(page.try_eval(tabs + ".length", 0) or 0):
+        if page.try_eval("(b=>!!b&&(b.scrollIntoView({block:'nearest',inline:'center'}),b.click(),true))(%s[%d])" % (tabs, n), False):
+            time.sleep(0.6)
+            if v_click(page, option, 1.5, mouse=True):
+                return True
+    return False
+
+
 def vinted_login(page):
     if "vinted.nl" not in page.url():
         page.goto(VINTED + "/")
     uid = lambda: (v_api(page, "/api/v2/users/current").get("user") or {}).get("id")
     me = uid()
+    if not me:  # na een tijd stilstaan verloopt de sessie van de pagina; opnieuw laden ververst die zonder opnieuw in te loggen
+        page.goto(VINTED + "/")
+        me = uid()
     if not me:
         log("Je bent niet ingelogd bij Vinted. Log zelf in in de browser van het portaal (tabblad Vinted); daarna gaat het vanzelf verder.", "action")
         JOB["state"] = "waiting"
@@ -1285,7 +1379,7 @@ def vinted_delete(page, item_id, uid=None):
 
 # Kenmerkvelden op het Vinted-formulier: code, soort (single/multi), huidige waarde en het opschrift van het veld.
 V_ATTR_FIELDS_JS = r"""[...document.querySelectorAll('[data-testid^="category-"][data-testid$="-input"]')].map(e=>{
-  const m=(e.getAttribute('data-testid')||'').match(/^category-(.+)-(single|multi)-list-input$/);if(!m)return null;
+  const m=(e.getAttribute('data-testid')||'').match(/^category-(.+?)-(single|multi)-[a-z_]+-input$/);if(!m)return null;
   const box=e.closest('[class*="Cell"],li,div[data-testid]')||e.parentElement;const l=box&&box.querySelector('label,h3,[class*="title" i]');
   return {code:m[1],kind:m[2],value:e.value||'',label:l?l.innerText.trim().slice(0,60):m[1]};}).filter(Boolean)"""
 
@@ -1299,7 +1393,7 @@ def vinted_clear_suggestions(page, stored_codes):
             continue
         cleared = False
         if f["kind"] == "multi" and re.search(r"recommended|optional|aanbevolen|optioneel", f["label"], re.I):
-            field = '[data-testid="category-%s-multi-list-input"]' % code
+            field = '[data-testid^="category-%s-multi-"][data-testid$="-input"]' % code
             if v_click(page, field, 5):
                 checked = ("[...document.querySelectorAll('input[id^=\"%s-checkbox-\"]')]"
                            ".filter(i=>i.checked).map(i=>i.id.split('-').pop())" % code)
@@ -1363,10 +1457,13 @@ def vinted_fill(page, ad):
         multi = "[...document.querySelectorAll('input[id^=\"%s-checkbox-\"]')]" % code
         if ok and page.try_eval(multi + ".length", 0):
             ok = v_sync(page, multi + ".filter(i=>i.checked).map(i=>i.id.split('-').pop())", "#" + code + "-%s", ids)
+        elif ok and page.try_eval("!!document.querySelector('[data-testid^=\"%s-group-\"]')" % code, False):
+            for i in ids:  # keuzes als tegels (zoals maten), soms verdeeld over tabbladen
+                ok = ok and v_grid_pick(page, code, i)
         else:
             for i in ids:
                 ok = ok and v_click(page, "#%s-%s" % (code, i), 5)
-        (done if ok else missed).append(code)
+        (done if ok else missed).append({"condition": "staat", "size": "maat", "material": "materiaal"}.get(code, code))
         v_close_dropdown(page)
     if v.get("colorIds"):
         ok = v_click(page, '[data-testid="color-select-dropdown-input"]', 5)
@@ -1417,6 +1514,9 @@ def job_vinted_repost(page, ad_id):
     if not ad:
         raise RuntimeError("Advertentie niet gevonden.")
     log("Start met '%s' op Vinted." % ad["title"])
+    missing = missing_for(ad)
+    if missing:
+        raise RuntimeError("Nog niet compleet voor Vinted. Vul bij Bewerken in: %s." % ", ".join(missing))
     old_id = ad.get("mpItemId") or ""
     if old_id:
         countdown()
@@ -1424,6 +1524,15 @@ def job_vinted_repost(page, ad_id):
     items = vinted_items(page, uid)
     title = norm_title(ad["title"])
     listed = old_id in [str(i["id"]) for i in items]
+    if not (old_id or ad.get("lastPosted") or ad.get("wasLive")):
+        # Een concept zet nooit een tweede artikel naast een bestaand met dezelfde titel: dan alleen koppelen.
+        taken = {a.get("mpItemId") for a in load_ads() if a["id"] != ad_id}
+        same = [str(i["id"]) for i in items if norm_title(i.get("title")) == title and str(i["id"]) not in taken
+                and not (i.get("is_closed") or i.get("is_draft") or i.get("is_hidden"))]
+        if same:
+            update_ad(ad_id, mpItemId=same[0], mpUrl="%s/items/%s" % (VINTED, same[0]))
+            log("Dit artikel staat al op Vinted (nummer %s) en is nu gekoppeld; er is niets nieuws geplaatst. Met Herplaatsen vervang je het." % same[0], "ok")
+            return
     if (old_id or ad.get("lastPosted") or ad.get("wasLive")) and not listed:
         # Elders opnieuw geplaatst? Dan hetzelfde artikel op titel terugvinden, zodat er geen tweede naast komt te staan.
         taken = {a.get("mpItemId") for a in load_ads() if a["id"] != ad_id}
@@ -1501,7 +1610,6 @@ TW_TITLE_WORDS = ("nieuw", "sealed", "te koop", "actie", "garantie")  # kreten d
 TW_MONTHS = {"jan": 1, "feb": 2, "mrt": 3, "maa": 3, "apr": 4, "mei": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9,
              "okt": 10, "nov": 11, "dec": 12}
 TW_DAYS = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"]
-tw_search_lock = threading.Lock()
 
 # Ingelogd = geen inloglink meer op de pagina; het eigen profielnummer staat in de link naar het eigen profiel.
 TW_ME_JS = r"""(function(){if(location.hostname!=='tweakers.net')return {on:false};
@@ -1560,16 +1668,7 @@ def tw_search(page, kind, kw):
 def tweakers_search(kind, kw):
     """Voor het formulier in het portaal: zoekt via de browser van het portaal, alleen als daar geen taak loopt."""
     kw = (kw or "").strip()
-    if len(kw) < 2:
-        return []
-    if JOB["state"] in ("running", "waiting"):
-        raise RuntimeError("Er loopt nu een taak in de browser van het portaal. Zoek opnieuw als die klaar is.")
-    with tw_search_lock:
-        page = Page("tweakers.net")
-        try:
-            return tw_search(page, kind, kw)
-        finally:
-            page.close()
+    return lookup("tweakers.net", tw_search, kind, kw, front=True) if len(kw) >= 2 else []
 
 
 # De eigen advertenties uit Advertentiebeheer (zonder de pagina in de browser te verlaten).
@@ -2147,25 +2246,505 @@ def job_tweakers_import_all(page):
         time.sleep(1.5)
 
 
+# ---------------------------------------------------------------- kopiëren tussen de sites
+SITE_NAMES = {"marktplaats": "Marktplaats", "vinted": "Vinted", "tweakers": "Tweakers"}
+TITLE_MAX = {"marktplaats": 60, "vinted": 100, "tweakers": 100}
+PHOTO_MAX = {"marktplaats": 24, "vinted": 20, "tweakers": 99}
+CATEGORY_MAP_FILE = os.path.join(DATA, "category-map.json")
+lookup_lock = threading.Lock()
+CACHE = {}  # wat de sites zelf aanleveren en zelden verandert: categorieboom, kleuren en de velden per categorie
+
+# De staat van een artikel in treden die alle drie de sites kennen.
+V_CONDITION = {6: "new", 1: "new", 2: "as_new", 3: "used", 4: "worn", 7: "defect"}
+TW_CONDITION = {"nieuw": "new", "goede staat": "as_new", "gebruikssporen": "used", "defect": "defect"}
+TW_STATE_FOR = {"new": "nieuw", "as_new": "goede staat", "used": "gebruikssporen", "worn": "gebruikssporen", "defect": "defect"}
+SEALED_RE = re.compile(r"sealed|geseald|verzegeld|nieuw in (de )?doos|in (de )?(originele |ongeopende )?verpakking|with tags|met kaartje", re.I)
+# Kleuren: de vaste nummers van Vinted met de basiskleur zoals Marktplaats die noemt.
+V_COLOR = {1: "zwart", 3: "grijs", 12: "wit", 20: "beige", 4: "beige", 21: "oranje", 11: "oranje", 22: "oranje", 7: "rood", 23: "rood", 5: "roze",
+           24: "roze", 6: "paars", 25: "paars", 26: "blauw", 9: "blauw", 27: "blauw", 17: "turquoise", 30: "groen", 10: "groen", 28: "groen",
+           16: "groen", 2: "bruin", 29: "geel", 8: "geel", 13: "zilver", 14: "goud"}
+V_COLOR_ID = {"zwart": 1, "grijs": 3, "wit": 12, "beige": 4, "oranje": 11, "rood": 7, "roze": 5, "paars": 6, "blauw": 9, "turquoise": 17,
+              "groen": 10, "bruin": 2, "geel": 8, "zilver": 13, "goud": 14}
+# Prijstypes: Tweakers kent vraagprijs / n.o.t.k. / ruilen / gratis, Marktplaats vaste prijs / bieden / gratis / zie omschrijving.
+MP_PRICE_TYPE = {"vraagprijs": "FIXED", "notk": "FAST_BID", "gratis": "FREE", "ruilen": "SEE_DESCRIPTION"}
+TW_PRICE_TYPE = {"FIXED": "vraagprijs", "FREE": "gratis"}  # al het andere (bieden, zie omschrijving) wordt n.o.t.k.
+SUGGEST_SKIP = {"voor", "with", "from", "nieuw", "nieuwe", "goed", "goede", "staat", "zeer", "zgan", "sealed", "maat", "size", "kleur", "color",
+                "origineel", "originele", "original", "other", "overige", "accessoires", "accessories", "devices", "heren", "dames", "product"}
+
+
+def site_of(ad):
+    return ad.get("site") if ad.get("site") in SITE_NAMES else "marktplaats"
+
+
+def mp_condition(value):
+    t = (value or "").strip().lower()
+    if not t:
+        return ""
+    if t == "nieuw":
+        return "new"
+    if "zo goed als nieuw" in t or "refurbished" in t:
+        return "as_new"
+    if re.search(r"defect|niet werkend|onderdelen|opknapper", t):
+        return "defect"
+    return "used"  # gebruikt, gedragen
+
+
+def category_key(ad):
+    """De categorie van een advertentie op zijn eigen site, als sleutel om te onthouden waar hij elders bij hoort."""
+    site = site_of(ad)
+    if site == "vinted":
+        path = (ad.get("vinted") or {}).get("catalogPath") or []
+        return str(path[-1]) if path else ""
+    if site == "tweakers":
+        return str((ad.get("tweakers") or {}).get("categoryId") or "")
+    ids = ad.get("categoryIds") or []
+    return str(ids[1]) if len(ids) == 2 else ""
+
+
+def category_value(ad):
+    site = site_of(ad)
+    if site == "vinted":
+        path = (ad.get("vinted") or {}).get("catalogPath") or []
+        return {"catalogPath": path, "category": ad.get("category") or ""} if path else None
+    if site == "tweakers":
+        t = ad.get("tweakers") or {}
+        return {"categoryId": t["categoryId"], "categoryTitle": t.get("categoryTitle") or ""} if t.get("categoryId") else None
+    ids = ad.get("categoryIds") or []
+    return {"categoryIds": ids, "bucketId": ad.get("bucketId") or "", "category": ad.get("category") or ""} if len(ids) == 2 else None
+
+
+def load_category_map():
+    try:
+        with open(CATEGORY_MAP_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def learn_category(ad):
+    """Onthoudt welke categorie je op deze site koos voor een categorie van de site waar de advertentie vandaan komt,
+    zodat een volgende kopie uit dezelfde categorie meteen goed staat. Een voorstel dat nog niet is bevestigd telt niet."""
+    src = ad.get("hints") or {}
+    value = category_value(ad)
+    if not src.get("site") or not src.get("categoryKey") or not value or ad.get("categoryGuess"):
+        return
+    key = "%s:%s>%s" % (src["site"], src["categoryKey"], site_of(ad))
+    with lock:
+        known = load_category_map()
+        if known.get(key) != value:
+            known[key] = value
+            with open(CATEGORY_MAP_FILE, "w", encoding="utf-8") as f:
+                json.dump(known, f, ensure_ascii=False, indent=1)
+
+
+def ad_hints(ad):
+    """Wat er over het artikel bekend is, los van de site: staat, merk, kleuren en maat."""
+    site, cond, brand, colors, size = site_of(ad), "", "", [], ""
+    if site == "vinted":
+        v = ad.get("vinted") or {}
+        ids = next((a.get("ids") or [] for a in v.get("attributes") or [] if a.get("code") == "condition"), [])
+        cond = V_CONDITION.get(ids[0], "") if ids else ""
+        brand = v.get("brandTitle") or ""
+        colors = [V_COLOR.get(c) for c in v.get("colorIds") or []]
+    elif site == "tweakers":
+        cond = TW_CONDITION.get((ad.get("tweakers") or {}).get("state") or "", "")
+    else:
+        for a in ad.get("attributes") or []:
+            vals, label, key = a.get("values") or [], (a.get("label") or "").strip().lower(), (a.get("key") or "").lower()
+            if not vals:
+                continue
+            if key == "condition" or label == "conditie":
+                cond = mp_condition(vals[0])
+            elif label == "merk" or "brand" in key:
+                brand = str(vals[0])
+            elif key == "color" or label == "kleur":
+                colors = [next((c for c in V_COLOR_ID if str(v).lower().startswith(c)), None) for v in vals]
+            elif key == "size" or label == "maat":
+                size = str(vals[0])
+    return {"site": site, "categoryKey": category_key(ad), "category": ad.get("category") or "", "condition": cond, "brand": brand,
+            "colors": [c for c in dict.fromkeys(colors) if c], "size": size}
+
+
+def mp_prefill(defs, hints):
+    """Kenmerken voor Marktplaats die uit de bron volgen (conditie, merk, kleur en maat), voor zover de categorie ze kent."""
+    out = []
+    for d in defs:
+        key, label, opts, val = d["key"], (d.get("label") or "").strip().lower(), d.get("options") or [], None
+        pick = lambda rx: next((o["value"] for o in opts if re.search(rx, (o["label"] or "").lower())), None)
+        same = lambda text: next((o["value"] for o in opts if (o["label"] or "").strip().lower() == text.strip().lower()), None)
+        if (key == "condition" or label == "conditie") and hints.get("condition"):
+            val = {"new": pick(r"^nieuw$"), "as_new": pick(r"zo goed als nieuw"), "used": pick(r"gebruikt|gedragen"), "worn": pick(r"gebruikt|gedragen"),
+                   "defect": pick(r"defect|niet werkend|onderdelen") or pick(r"gebruikt|gedragen")}.get(hints["condition"])
+        elif label == "merk" and hints.get("brand"):
+            val = hints["brand"][: d.get("max") or 64] if d["type"] == "TEXT" else same(hints["brand"])
+        elif (key == "color" or label == "kleur") and hints.get("colors"):
+            val = next((o["value"] for c in hints["colors"] for o in opts if (o["label"] or "").lower().startswith(c)), None)
+        elif (key == "size" or label == "maat") and hints.get("size"):
+            if d["type"] == "NUMERIC":
+                val = hints["size"].replace(",", ".") if re.match(r"^\d+([.,]\d)?$", hints["size"].strip()) else None
+            else:
+                val = same(hints["size"])
+        if val:
+            out.append({"key": key, "label": d.get("label") or key, "type": d["type"], "values": [val]})
+    return out
+
+
+def missing_for(ad):
+    """Wat er nog moet gebeuren voordat het portaal de advertentie zelf kan plaatsen. Bij Marktplaats en Vinted alleen voor
+    concepten: wat al op de site heeft gestaan, had daar toen alles voor."""
+    site = site_of(ad)
+    if site == "tweakers":
+        return tw_missing(ad)
+    if ad.get("mpItemId") or ad.get("mpUrl") or ad.get("lastPosted") or ad.get("wasLive"):
+        return []
+    out = []
+    if site == "vinted":
+        v = ad.get("vinted") or {}
+        if not v.get("catalogPath"):
+            out.append("categorie")
+        else:
+            have = {a.get("code") for a in v.get("attributes") or [] if a.get("ids")}
+            out += [n.get("label") or n.get("code") for n in v.get("required") or [{"code": "condition", "label": "staat"}] if n.get("code") not in have]
+        if not (ad.get("price") or "").strip():
+            out.append("prijs")
+        if not (ad.get("description") or "").strip():
+            out.append("beschrijving")
+        if not ad.get("photos"):
+            out.append("foto")
+    else:
+        if len(ad.get("categoryIds") or []) != 2:
+            out.append("categorie")
+        elif ad.get("categoryGuess"):
+            out.append("categorie controleren (voorstel: %s)" % (ad.get("category") or "onbekend"))
+        if (ad.get("priceType") or "FIXED") == "FIXED" and not (ad.get("price") or "").strip():
+            out.append("prijs")
+    return out
+
+
+def lookup(host, fn, *args, **kw):
+    """Opzoekwerk voor het formulier in het portaal: leest iets op via de browser van het portaal, alleen als daar geen taak loopt."""
+    if JOB["state"] in ("running", "waiting"):
+        raise RuntimeError("Er loopt nu een taak in de browser van het portaal. Probeer het opnieuw als die klaar is.")
+    with lookup_lock:
+        page = Page(host, front=kw.get("front", False))
+        try:
+            return fn(page, *args)
+        finally:
+            page.close()
+
+
+def num(value, what="categorie"):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise RuntimeError("Ongeldige %s." % what)
+
+
+def mp_origin(page):
+    if not page.url().startswith(MP + "/"):
+        page.goto(MP + "/")
+
+
+def mp_categories(page, kw):
+    """Categorieën die Marktplaats zelf voorstelt bij een titel of zoekwoord (dezelfde zoeker als 'Vind categorie' bij het plaatsen)."""
+    mp_origin(page)
+    res = page.eval("%s(%s)" % (V_FETCH, json.dumps("/plaats/api/v1/categories/suggestion?keywords=" + quote(kw))))
+    if not isinstance(res, list):
+        raise RuntimeError("Marktplaats gaf geen categorieën terug (code %s). Ben je ingelogd bij Marktplaats?" % (res or {}).get("__status"))
+    return [{"l1": c["parentId"], "l2": c["id"], "bucket": str(c.get("bucketId") or ""), "title": "%s > %s" % (c.get("parentName") or "", c.get("name") or ""),
+             "path": c.get("bucketName") or ""} for c in res[:10] if c.get("id") and c.get("parentId")]
+
+
+def mp_attribute_defs(page, l1, l2, bucket):
+    """De kenmerken die het plaatsformulier van Marktplaats in deze categorie kent, uit de gegevens van het formulier zelf."""
+    l1, l2, bucket = num(l1), num(l2), str(bucket or "").strip()
+    if ("mp", l2, bucket) not in CACHE:
+        mp_origin(page)
+        url = "/plaats/%d/%d" % (l1, l2) + ("?bucketId=%d" % num(bucket) if bucket else "")
+        html = page.eval("fetch(%s,{credentials:'include'}).then(r=>r.ok?r.text():'').catch(()=>'')" % json.dumps(url)) or ""
+        try:
+            cfg = json.JSONDecoder().raw_decode(html[re.search(r"window\.__CONFIG__\s*=\s*", html).end():])[0]
+            raw = cfg["reactData"]["attributeDetails"]["attributes"]
+        except Exception:
+            raise RuntimeError("Marktplaats gaf de kenmerken van deze categorie niet terug. Ben je ingelogd bij Marktplaats?")
+        out = []
+        for kind, typ in (("singleSelect", "SINGLE_SELECT"), ("multiSelect", "MULTI_SELECT"), ("text", "TEXT"), ("numeric", "NUMERIC"), ("boolean", "BOOLEAN")):
+            for a in raw.get(kind) or []:
+                if a.get("editable") is False or not a.get("key"):
+                    continue
+                out.append({"key": a["key"], "label": a.get("label") or a["key"], "type": typ, "required": bool(a.get("mandatory")),
+                            "options": [{"value": o.get("key"), "label": o.get("value") or o.get("key")} for o in a.get("values") or []],
+                            "max": a.get("maxLength") or 0, "unit": a.get("unit") or ""})
+        out.sort(key=lambda a: not a["required"])
+        CACHE[("mp", l2, bucket)] = out
+    return CACHE[("mp", l2, bucket)]
+
+
+# Zelfde verzoek als het uploadformulier van Vinted zelf doet om de velden van een categorie te tonen, vanuit de ingelogde pagina
+# en met het kenmerk dat die pagina daarvoor meekrijgt. Het leest alleen op; er wordt niets op het account gewijzigd.
+V_POST = r"""((u,b)=>{const m=document.documentElement.innerHTML.match(/CSRF_TOKEN\\?":\\?"([^"\\]+)/);
+  return fetch(u,{method:'POST',credentials:'include',headers:{accept:'application/json','content-type':'application/json','x-csrf-token':m?m[1]:''},
+    body:JSON.stringify(b)}).then(r=>r.ok?r.json():({__status:r.status})).catch(e=>({__status:0}))})"""
+
+
+def vinted_read(page, fetch):
+    """Leest iets op bij Vinted; bij een verlopen sessie van de pagina eerst opnieuw laden en het nog één keer proberen."""
+    if not page.url().startswith(VINTED + "/"):
+        page.goto(VINTED + "/")
+    res = fetch()
+    if isinstance(res, dict) and res.get("__status") in (401, 403):
+        page.goto(VINTED + "/")
+        res = fetch()
+    if not isinstance(res, dict) or "__status" in res:
+        raise RuntimeError("Vinted gaf geen antwoord (code %s). Ben je ingelogd bij Vinted? Klik op het tabblad Vinted op 'Browser openen / inloggen'."
+                           % (res.get("__status") if isinstance(res, dict) else "?"))
+    return res
+
+
+def vinted_tree(page):
+    if "v-tree" not in CACHE:
+        flat = []
+
+        def walk(nodes, ids, names):
+            for n in nodes or []:
+                i, t = ids + [n.get("id")], names + [n.get("title") or ""]
+                if n.get("catalogs"):
+                    walk(n["catalogs"], i, t)
+                else:
+                    flat.append({"id": n.get("id"), "ids": i, "title": t[-1], "path": " > ".join(t[:-1]), "full": " > ".join(t).lower()})
+
+        walk(vinted_read(page, lambda: v_api(page, "/api/v2/item_upload/catalogs")).get("catalogs"), [], [])
+        if not flat:
+            raise RuntimeError("Vinted gaf de categorieën niet terug.")
+        CACHE["v-tree"] = flat
+    return CACHE["v-tree"]
+
+
+def v_cat(c):
+    return {"id": c["id"], "ids": c["ids"], "title": c["title"], "path": c["path"]}
+
+
+def vinted_categories(page, kw):
+    """Zoekt in de categorieboom van Vinted; alle zoekwoorden moeten in het pad voorkomen."""
+    words = [w for w in re.split(r"[\s>]+", kw.lower()) if w]
+    hits = [c for c in vinted_tree(page) if all(w in c["full"] for w in words)]
+    hits.sort(key=lambda c: (not all(w in c["title"].lower() for w in words), len(c["ids"]), c["full"]))
+    return [v_cat(c) for c in hits[:12]]
+
+
+def vinted_suggest(page, text):
+    """Vinted stelt zelf geen categorie voor bij een titel. Dit zoekt categorieën waarvan de naam woorden uit de titel of uit de
+    categorie van de bron bevat; het blijft een voorstel waaruit je zelf kiest."""
+    words = {w for w in re.findall(r"[a-z0-9à-ÿ]{4,}", (text or "").lower())} - SUGGEST_SKIP
+    stems = {w[:-1] if w.endswith("s") and len(w) > 4 else w for w in words}
+    tree = vinted_tree(page)
+    rare = {w: 1.0 / max(1, sum(1 for c in tree if w in c["title"].lower())) for w in stems}  # een zeldzaam woord zegt meer dan een algemeen
+    scored = []
+    for c in tree:
+        title = c["title"].lower()
+        score = sum(rare[w] for w in stems if w in title)
+        if score:
+            scored.append((-score, len(c["ids"]), c["full"], c))
+    scored.sort(key=lambda s: s[:3])
+    return [v_cat(s[3]) for s in scored[:8]]
+
+
+def vinted_attribute_defs(page, catalog_id):
+    """De velden die Vinted in deze categorie vraagt (staat, maat, materiaal ...) met hun keuzes."""
+    cid = num(catalog_id)
+    if ("v", cid) not in CACHE:
+        body = json.dumps({"attributes": [{"code": "category", "value": [cid]}]})
+        d = vinted_read(page, lambda: page.eval("%s(%s,%s)" % (V_POST, json.dumps("/api/v2/item_upload/attributes"), body)))
+        attrs, special = [], []
+        for a in d.get("attributes") or []:
+            c = a.get("configuration")
+            if not c:
+                special.append(a.get("code"))
+                continue
+            groups, opts = c.get("options") or [], []
+            for g in groups:
+                for o in g.get("options") or ([] if g.get("type") == "group" else [g]):
+                    opts.append({"value": o.get("id"), "label": o.get("title") or "", "group": (g.get("title") or "") if len(groups) > 1 else ""})
+            attrs.append({"key": a.get("code"), "label": c.get("title") or a.get("code"), "required": bool(c.get("required")),
+                          "type": "MULTI_SELECT" if c.get("selection_type") == "multi" else "SINGLE_SELECT", "limit": c.get("selection_limit") or 0, "options": opts})
+        if not attrs and not special:
+            raise RuntimeError("Vinted gaf de velden van deze categorie niet terug.")
+        CACHE[("v", cid)] = {"attributes": attrs, "brand": "brand" in special, "color": "color" in special}
+    return CACHE[("v", cid)]
+
+
+def vinted_brands(page, catalog_id, kw):
+    path = "/api/v2/item_upload/brands?%skeyword=%s" % ("category_id=%d&" % num(catalog_id) if str(catalog_id or "").strip() else "", quote(kw))
+    return [{"id": b.get("id"), "title": b.get("title") or ""} for b in (vinted_read(page, lambda: v_api(page, path)).get("brands") or [])[:12]]
+
+
+def vinted_colors(page):
+    if "v-colors" not in CACHE:
+        cols = vinted_read(page, lambda: v_api(page, "/api/v2/item_upload/colors")).get("colors") or []
+        CACHE["v-colors"] = [{"id": c.get("id"), "title": c.get("title") or "", "hex": c.get("hex") or ""} for c in cols]
+    return CACHE["v-colors"]
+
+
+def vinted_prefill(page, catalog_id, hints, text=""):
+    """Velden voor Vinted die uit de bron volgen (staat, maat, merk en kleur), en welke velden Vinted in deze categorie verplicht stelt."""
+    defs = vinted_attribute_defs(page, catalog_id)
+    by_key = {d["key"]: d for d in defs["attributes"]}
+    out = {"attributes": [], "required": [{"code": d["key"], "label": "staat" if d["key"] == "condition" else d["label"].lower()}
+                                          for d in defs["attributes"] if d["required"]]}
+    if "condition" in by_key and hints.get("condition"):
+        ids = [o["value"] for o in by_key["condition"]["options"]]
+        want = {"new": 6 if SEALED_RE.search(text or "") else 1, "as_new": 2, "used": 3, "worn": 4, "defect": 7 if 7 in ids else 4}.get(hints["condition"])
+        if want in ids:
+            out["attributes"].append({"code": "condition", "ids": [want]})
+    if "size" in by_key and hints.get("size"):
+        hit = next((o["value"] for o in by_key["size"]["options"] if (o["label"] or "").strip().lower() == hints["size"].strip().lower()), None)
+        if hit:
+            out["attributes"].append({"code": "size", "ids": [hit]})
+    if defs["brand"] and hints.get("brand"):
+        for name in dict.fromkeys([hints["brand"].strip(), re.sub(r"[^\w\s&'.+-]", "", hints["brand"]).strip()]):
+            hit = next((b for b in (vinted_brands(page, catalog_id, name) if len(name) >= 2 else []) if (b["title"] or "").strip().lower() == name.lower()), None)
+            if hit:
+                out.update(brandId=hit["id"], brandTitle=hit["title"])
+                break
+    if defs["color"]:
+        out["colorIds"] = [V_COLOR_ID[c] for c in hints.get("colors") or [] if c in V_COLOR_ID][:2]
+    return out
+
+
+def vinted_form_fields(page, catalog_id, hints, text="", title=""):
+    """Alles wat het formulier in het portaal nodig heeft zodra een Vinted-categorie is gekozen."""
+    defs = vinted_attribute_defs(page, catalog_id)
+    out = dict(defs, colors=vinted_colors(page) if defs["color"] else [], prefill=vinted_prefill(page, catalog_id, hints or {}, text), brandSuggest=[])
+    first = (re.findall(r"[^\W\d_]{3,}", title or "") or [""])[0]
+    if defs["brand"] and first and not out["prefill"].get("brandId"):
+        try:  # alleen een voorstel om uit te kiezen: het eerste woord van de titel is vaak het merk
+            found = vinted_brands(page, catalog_id, first)
+            out["brandSuggest"] = sorted(found, key=lambda b: (b["title"] or "").strip().lower() != first.lower())[:4]
+        except Exception:
+            pass
+    return out
+
+
+def form_lookup(path, q):
+    """Opzoekwerk voor het formulier in het portaal: categorieën, merken en de velden van een categorie."""
+    kw = (q.get("q") or "").strip()
+    ad = get_ad(q.get("ad") or "") or {}
+    hints = ad.get("hints") or {}
+    title = (q.get("title") or ad.get("title") or "").strip()
+    text = "%s\n%s" % (title, ad.get("description") or "")
+    if path == "/api/tweakers/search":
+        return {"results": tweakers_search(q.get("kind") or "", kw)}
+    if path == "/api/marktplaats/search":
+        return {"results": lookup("marktplaats.nl", mp_categories, kw) if len(kw) >= 2 else []}
+    if path == "/api/marktplaats/attributes":
+        defs = lookup("marktplaats.nl", mp_attribute_defs, q.get("l1"), q.get("l2"), q.get("bucket"))
+        return {"attributes": defs, "prefill": mp_prefill(defs, hints)}
+    if path == "/api/vinted/search":
+        if q.get("kind") == "suggest":
+            return {"results": lookup("vinted.nl", vinted_suggest, "%s %s" % (kw, (hints.get("category") or "").split(">")[-1]))}
+        if len(kw) < 2:
+            return {"results": []}
+        if q.get("kind") == "brand":
+            return {"results": lookup("vinted.nl", vinted_brands, q.get("catalog"), kw)}
+        return {"results": lookup("vinted.nl", vinted_categories, kw)}
+    if path == "/api/vinted/attributes":
+        return lookup("vinted.nl", vinted_form_fields, q.get("catalog"), hints, text, title)
+    raise RuntimeError("Niet gevonden")
+
+
+def clip_title(title, limit):
+    """Kort een titel in tot wat de site toelaat, bij voorkeur op een woordgrens."""
+    title = re.sub(r"\s+", " ", title or "").strip()
+    if len(title) <= limit:
+        return title
+    cut = title[:limit + 1]
+    cut = cut[:cut.rfind(" ")] if cut.rfind(" ") > limit * 0.6 else title[:limit]
+    return cut.rstrip(" -–,;:/|")
+
+
+def vinted_size_label(page, ad):
+    """De maat van een Vinted-artikel als tekst (het artikel zelf bewaart alleen het nummer van de keuze)."""
+    v = ad.get("vinted") or {}
+    ids = next((a.get("ids") or [] for a in v.get("attributes") or [] if a.get("code") == "size"), [])
+    field = next((d for d in vinted_attribute_defs(page, v["catalogPath"][-1])["attributes"] if d["key"] == "size"), None) if ids else None
+    return next((o["label"] for o in (field or {}).get("options", []) if o["value"] == ids[0]), "") if ids else ""
+
+
+def enrich_copy(page, ad_id):
+    """Vult een kopie aan met wat de doelsite zelf aanlevert: een categorievoorstel bij de titel (Marktplaats) en de kenmerken die
+    uit de bron volgen. Het voorstel moet je nog bevestigen; een eerder door jou gekozen categorie niet."""
+    ad = get_ad(ad_id)
+    site, hints, text = site_of(ad), ad.get("hints") or {}, "%s\n%s" % (ad.get("title") or "", ad.get("description") or "")
+    if site == "marktplaats":
+        if len(ad.get("categoryIds") or []) != 2:
+            found = mp_categories(page, ad["title"])
+            if not found:
+                return
+            update_ad(ad_id, categoryIds=[found[0]["l1"], found[0]["l2"]], bucketId=found[0]["bucket"], category=found[0]["title"], categoryGuess=True)
+            ad = get_ad(ad_id)
+        update_ad(ad_id, attributes=mp_prefill(mp_attribute_defs(page, ad["categoryIds"][0], ad["categoryIds"][1], ad.get("bucketId")), hints))
+    elif site == "vinted" and (ad.get("vinted") or {}).get("catalogPath"):
+        v = dict(ad["vinted"])
+        v.update(vinted_prefill(page, v["catalogPath"][-1], hints, text))
+        update_ad(ad_id, vinted=v)
+
+
 def copy_ad(ad_id, site):
-    """Maakt van een advertentie een concept voor een andere site (titel, tekst, prijs en foto's gaan mee)."""
+    """Maakt van een advertentie een concept voor een andere site. Titel, tekst, prijs en foto's gaan mee; staat, merk, kleur en
+    maat worden vertaald naar wat de andere site kent. Geeft (advertentie, bestond_al) terug."""
     src = get_ad(ad_id)
-    if not src or site != "tweakers":
-        raise RuntimeError("Kopiëren kan alleen naar Tweakers.")
-    ad = upsert_ad({"site": site, "title": (src.get("title") or "")[:100], "description": src.get("description") or "",
-                    "price": src.get("price") or "", "priceType": "vraagprijs", "category": "", "mpUrl": "", "tweakers": {}})
+    if not src or site not in SITE_NAMES or site == site_of(src):
+        raise RuntimeError("Kies een andere site om naar te kopiëren.")
+    title = clip_title(src.get("title") or "", TITLE_MAX[site])
+    twin = next((a for a in load_ads() if site_of(a) == site and norm_title(a.get("title")) == norm_title(title)), None)
+    if twin:  # staat er al: geen tweede concept ernaast
+        return twin, True
+    hints = ad_hints(src)
+    if hints["site"] == "vinted" and site == "marktplaats":
+        try:
+            hints["size"] = lookup("vinted.nl", vinted_size_label, src)
+        except Exception:
+            pass
+    learned = (load_category_map().get("%s:%s>%s" % (hints["site"], hints["categoryKey"], site)) if hints["categoryKey"] else None) or {}
+    body = {"site": site, "title": title, "description": src.get("description") or "", "mpUrl": "", "hints": hints, "categoryGuess": False,
+            "price": src.get("price") if re.match(r"^\d+(,\d{1,2})?$", (src.get("price") or "").strip()) else "", "category": ""}
+    kind = src.get("priceType") or ""  # het prijstype van de bron, vertaald naar wat de doelsite kent
+    if site == "tweakers":
+        tw = {"state": TW_STATE_FOR.get(hints["condition"], "")}
+        if learned.get("categoryId"):
+            tw.update(categoryId=learned["categoryId"], categoryTitle=learned.get("categoryTitle") or "")
+        body.update(priceType=TW_PRICE_TYPE.get(kind, "notk") if hints["site"] == "marktplaats" and kind else "vraagprijs",
+                    category=tw.get("categoryTitle") or "", tweakers=tw)
+    elif site == "vinted":
+        v = {"packageSizeId": 1, "attributes": [], "colorIds": [V_COLOR_ID[c] for c in hints["colors"] if c in V_COLOR_ID][:2]}
+        if learned.get("catalogPath"):
+            v["catalogPath"] = learned["catalogPath"]
+        body.update(priceType="FIXED", category=learned.get("category") or "", vinted=v)
+    else:
+        body.update(priceType=MP_PRICE_TYPE.get(kind, "FIXED") if hints["site"] == "tweakers" else "FIXED", buyNow=True, attributes=[],
+                    deliveryMethod="Ophalen of Verzenden", categoryIds=learned.get("categoryIds") or [],
+                    bucketId=learned.get("bucketId") or "", category=learned.get("category") or "")
+    ad = upsert_ad(body)
     folder = os.path.join(PHOTOS, ad["id"])
     os.makedirs(folder, exist_ok=True)
     names = []
-    for fn in src.get("photos") or []:
+    for fn in (src.get("photos") or [])[:PHOTO_MAX[site]]:
         try:
             shutil.copyfile(os.path.join(PHOTOS, src["id"], fn), os.path.join(folder, fn))
             names.append(fn)
         except OSError:
             pass
     update_ad(ad["id"], photos=names)
-    add_history(ad["id"], "Gekopieerd van %s" % {"vinted": "Vinted"}.get(src.get("site"), "Marktplaats"))
-    return get_ad(ad["id"])
+    note = "Gekopieerd van %s" % SITE_NAMES[hints["site"]]
+    if title != re.sub(r"\s+", " ", src.get("title") or "").strip():
+        note += "; titel ingekort tot %d tekens" % TITLE_MAX[site]
+    if site != "tweakers":
+        try:
+            lookup({"marktplaats": "marktplaats.nl", "vinted": "vinted.nl"}[site], enrich_copy, ad["id"])
+        except Exception:
+            pass  # de browser van het portaal is bezet of niet ingelogd: het formulier vult dit later aan
+    add_history(ad["id"], note)
+    return get_ad(ad["id"]), False
 
 
 # ---------------------------------------------------------------- webserver
@@ -2255,14 +2834,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         if path == "/api/state":
-            return self.send_json({"ads": load_ads(), "job": JOB, "chrome": chrome_running(), "vncPort": VNC_PORT,
+            return self.send_json({"ads": [dict(a, missing=missing_for(a)) for a in load_ads()], "job": JOB, "chrome": chrome_running(), "vncPort": VNC_PORT,
                                    "vncPassword": VNC_PASSWORD, "auth": AUTH_REQUIRED, "settings": load_settings(), "version": VERSION})
         if path == "/api/log":
             return self.send_json({"log": read_log()})
-        if path == "/api/tweakers/search":
-            q = parse_qs(urlparse(self.path).query)
+        if re.match(r"^/api/(tweakers|marktplaats|vinted)/(search|attributes)$", path):
             try:
-                return self.send_json({"results": tweakers_search((q.get("kind") or [""])[0], (q.get("q") or [""])[0])})
+                return self.send_json(form_lookup(path, {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}))
             except Exception as e:
                 return self.send_json({"error": str(e)}, 400)
         m = re.match(r"^/photos/([a-f0-9]{12})/([A-Za-z0-9._-]+)$", path)
@@ -2291,16 +2869,18 @@ class Handler(BaseHTTPRequestHandler):
                 delete_ad(m.group(1))
                 return self.send_json({"ok": True})
             if m and m.group(2) == "copy":
-                return self.send_json({"ad": copy_ad(m.group(1), body.get("site"))})
+                ad, existing = copy_ad(m.group(1), body.get("site"))
+                return self.send_json({"ad": dict(ad, missing=missing_for(ad)), "existing": existing})
             if m and m.group(2) == "repost":
                 ad = get_ad(m.group(1)) or {}
                 if ad.get("site") == "tweakers":
                     start_job("%s op Tweakers: %s" % ("Herplaatsen" if ad.get("mpItemId") else "Plaatsen", ad.get("title", "")),
                               job_tweakers_repost, m.group(1), host="tweakers.net")
                 elif ad.get("site") == "vinted":
-                    start_job("Herplaatsen op Vinted: %s" % ad.get("title", ""), job_vinted_repost, m.group(1), host="vinted.nl")
+                    start_job("%s op Vinted: %s" % ("Herplaatsen" if ad.get("mpItemId") else "Plaatsen", ad.get("title", "")),
+                              job_vinted_repost, m.group(1), host="vinted.nl")
                 else:
-                    start_job("Herplaatsen: %s" % ad.get("title", ""), job_repost, m.group(1))
+                    start_job("%s: %s" % ("Herplaatsen" if ad.get("mpItemId") else "Plaatsen", ad.get("title", "")), job_repost, m.group(1))
             elif path == "/api/vinted/import-all":
                 start_job("Vinted-artikelen importeren", job_vinted_import_all, host="vinted.nl")
             elif path == "/api/tweakers/open":

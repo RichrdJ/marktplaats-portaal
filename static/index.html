@@ -68,6 +68,18 @@ textarea{min-height:160px;resize:vertical}
 .chip{display:inline-flex;gap:8px;align-items:center;background:var(--soft);border-radius:99px;padding:3px 6px 3px 12px;font-size:13px;color:var(--ink)}
 .chip button{border:0;background:none;padding:0 6px;font-size:15px;line-height:1}
 .hint{margin:0}
+.note{margin:0;font-size:13px;color:var(--warn)}
+.note button,.hint button{font-size:12px;padding:2px 8px;margin-left:6px}
+.attrs{display:grid;gap:12px}
+.attrs:empty{display:none}
+details.multi{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px;color:var(--mute)}
+details.multi summary{cursor:pointer}
+details.multi summary b{color:var(--ink);font-weight:400}
+.opts{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:8px;max-height:170px;overflow:auto}
+.opts label{display:flex;gap:6px;align-items:center;color:var(--ink);font-size:13px}
+.opts input{width:auto}
+.sw{display:inline-block;width:12px;height:12px;border-radius:50%;border:1px solid var(--line)}
+.ad .acts select{width:auto;padding:7px 10px;background:var(--card);cursor:pointer}
 @media (max-width:640px){.ad{grid-template-columns:64px 1fr}.ad img,.ad .ph{width:64px;height:52px}.ad .acts{grid-column:1/-1;justify-content:flex-start}.row{grid-template-columns:1fr}}
 </style>
 </head>
@@ -79,7 +91,7 @@ textarea{min-height:160px;resize:vertical}
   <a id="btnVnc" target="_blank" rel="noopener" hidden><button type="button">Browser bekijken</button></a>
   <button id="btnImport" data-site="marktplaats tweakers">Importeren</button>
   <button id="btnVintedImport" data-site="vinted">Artikelen importeren</button>
-  <button class="primary" id="btnNew" data-site="marktplaats tweakers">Nieuwe advertentie</button>
+  <button class="primary" id="btnNew">Nieuwe advertentie</button>
   <button id="btnLogout" hidden>Uitloggen</button>
 </header>
 <main>
@@ -111,6 +123,7 @@ textarea{min-height:160px;resize:vertical}
 <dialog id="dlg">
   <form id="frm">
     <h2 id="frmTitle">Advertentie</h2>
+    <p class="hint" id="copyHint" hidden></p>
     <label>Titel<input name="title" required maxlength="60"></label>
     <label>Beschrijving<textarea name="description"></textarea></label>
     <div class="row">
@@ -121,7 +134,27 @@ textarea{min-height:160px;resize:vertical}
       <label data-site="tweakers">Prijstype<select name="twPriceType">
         <option value="vraagprijs">Vraagprijs</option><option value="notk">N.o.t.k.</option>
         <option value="ruilen">Ruilen</option><option value="gratis">Gratis</option></select></label>
+      <label data-site="vinted">Pakketformaat<select name="vPackage">
+        <option value="1">Klein</option><option value="2">Middel</option><option value="3">Groot</option><option value="8">Groot en zwaar</option></select></label>
       <label>Prijs (€)<input name="price" inputmode="decimal" placeholder="25,00"></label>
+    </div>
+    <div data-site="marktplaats" style="display:grid;gap:12px">
+      <label>Categorie op Marktplaats<input id="mpCatQ" placeholder="Zoek categorie, bijv. smartwatch of herenfiets" autocomplete="off"></label>
+      <div id="mpCatSel"></div><div class="found" id="mpCatRes"></div>
+      <div class="attrs" id="mpAttrs"></div>
+      <div class="row">
+        <label>Levering<select name="mpDelivery"><option>Ophalen of Verzenden</option><option>Ophalen</option><option>Verzenden</option></select></label>
+        <label style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px;align-self:end;padding-bottom:8px"><input type="checkbox" name="buyNow" style="width:auto"> Direct Kopen toestaan (bij vaste prijs)</label>
+      </div>
+    </div>
+    <div data-site="vinted" style="display:grid;gap:12px">
+      <label>Categorie op Vinted<input id="vCatQ" placeholder="Zoek categorie zoals Vinted die noemt, bijv. smartwatch of dress" autocomplete="off"></label>
+      <div id="vCatSel"></div><div class="found" id="vCatRes"></div>
+      <div id="vBrandBox" style="display:grid;gap:12px" hidden>
+        <label>Merk (optioneel)<input id="vBrandQ" placeholder="Zoek merk, bijv. Apple" autocomplete="off"></label>
+        <div id="vBrandSel"></div><div class="found" id="vBrandRes"></div>
+      </div>
+      <div class="attrs" id="vAttrs"></div>
     </div>
     <div data-site="tweakers" style="display:grid;gap:12px">
       <label>Product op Tweakers (optioneel; een gekoppelde advertentie wordt beter gevonden)
@@ -142,8 +175,6 @@ textarea{min-height:160px;resize:vertical}
       </div>
       <p class="hint" id="twHint"></p>
     </div>
-    <label data-site="marktplaats" style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" name="buyNow" style="width:auto"> Direct Kopen toestaan (bij vaste prijs)</label>
-    <label data-site="marktplaats">Categorie (geheugensteun bij het plaatsen)<input name="category" placeholder="Bijv. Fietsen en Brommers > Fietsen | Heren"></label>
     <label>Link van de huidige advertentie (leeg = nog niet geplaatst)<input name="mpUrl" placeholder="https://..."></label>
     <label>Foto's (eerste is de hoofdfoto)<input type="file" id="files" accept="image/*" multiple></label>
     <div class="thumbs" id="thumbs"></div>
@@ -191,7 +222,7 @@ function ask(msg,opt={}){
     d.showModal(); if(opt.input) inp.focus(); if(opt.wide) $('#askMsg').scrollTop=$('#askMsg').scrollHeight;
   });
 }
-let state={ads:[],job:{state:'idle',steps:[]},chrome:false}, editing=null, editSite='marktplaats', photos=[], tw={}, twFound={}, twTimer=null;
+let state={ads:[],job:{state:'idle',steps:[]},chrome:false}, editing=null, editSite='marktplaats', photos=[], tw={}, mp={}, vi={}, defs={}, found={}, timers={}, formSeq=0;
 const SITES={marktplaats:'Marktplaats',vinted:'Vinted',tweakers:'Tweakers'};
 let site='marktplaats'; try{ const t=localStorage.getItem('portaal-tab'); if(SITES[t]) site=t; }catch(e){}
 const siteOf=a=>SITES[a.site]?a.site:'marktplaats';
@@ -231,17 +262,17 @@ function render(){
     const live=!!a.mpItemId||!!a.mpUrl;
     const img=a.photos&&a.photos[0]?`<img src="/photos/${a.id}/${encodeURIComponent(a.photos[0])}" alt="">`:'<div class="ph"></div>';
     const price=a.priceType&&!['FIXED','vraagprijs'].includes(a.priceType)?({FAST_BID:'Bieden',BIDDING:'Bieden',FREE:'Gratis',SEE_DESCRIPTION:'Zie omschrijving',notk:'N.o.t.k.',ruilen:'Ruilen',gratis:'Gratis'}[a.priceType]||a.priceType):(a.price?'€ '+esc(a.price):'geen prijs');
-    const todo=site==='tweakers'?twMissing(a):[];
+    const todo=a.missing||[];
     const tw=a.tweakers||{};  // weekregel van Tweakers: telt vanaf de laatste plaatsing of insturing die het portaal kent
     const twBase=site==='tweakers'?Math.max(0,...[a.lastPosted&&Date.parse(a.lastPosted),tw.submittedAt&&Date.parse(tw.submittedAt),tw.placedAt&&Date.parse(tw.placedAt.slice(0,10)+'T00:00:00')+864e5].filter(x=>x&&!isNaN(x))):0;
     const again=twBase?new Date(twBase+7*864e5):null;
     return `<div class="ad">${img}<div><h3>${esc(a.title)}</h3>
       <div class="meta"><span class="badge ${live?'live':''}">${live?'Op '+siteName(site):'Concept'}</span>${price} · ${(a.photos||[]).length} foto's
       ${a.lastPosted?' · laatst geplaatst '+fmtDate(a.lastPosted):''}${a.mpUrl?` · <a href="${esc(a.mpUrl)}" target="_blank" rel="noopener">bekijk</a>`:''}
-      ${todo.length?' · nog invullen: '+esc(todo.join(', ')):''}${again&&again>new Date()?' · opnieuw plaatsen kan vanaf '+fmtDate(again):''}</div></div>
-      <div class="acts"><button class="primary" data-a="repost" data-id="${a.id}" ${busy()||todo.length?'disabled':''}>${live?'Herplaatsen':'Plaatsen'}</button>
-      <button data-a="edit" data-id="${a.id}">Bewerken</button>${site==='tweakers'?'':`<button data-a="copy" data-id="${a.id}" title="Maakt een concept op het tabblad Tweakers">Naar Tweakers</button>`}<button class="danger" data-a="del" data-id="${a.id}">Wissen</button></div></div>`;
-  }).join(''):`<div class="empty">${site==='tweakers'?'Nog geen advertenties voor Tweakers. Maak er een aan, kopieer er een vanaf Marktplaats of Vinted met "Naar Tweakers", of importeer een advertentie van je account.':site==='vinted'?'Nog geen Vinted-artikelen. Log in via "Browser openen / inloggen" en klik daarna op "Artikelen importeren".':'Nog geen advertenties. Maak er een aan, of importeer een bestaande advertentie via zijn Marktplaats-link.'}</div>`;
+      ${todo.length?' · nog te doen: '+esc(todo.join(', ')):''}${again&&again>new Date()?' · opnieuw plaatsen kan vanaf '+fmtDate(again):''}</div></div>
+      <div class="acts"><button class="primary" data-a="repost" data-id="${a.id}" ${busy()||todo.length?'disabled':''} ${todo.length?'title="Vul eerst aan via Bewerken"':''}>${live?'Herplaatsen':'Plaatsen'}</button>
+      <button data-a="edit" data-id="${a.id}">Bewerken</button><select data-copy="${a.id}" title="Maakt een concept op het andere tabblad; er wordt nog niets geplaatst" aria-label="Kopieer naar een andere site"><option value="">Kopieer naar…</option>${Object.keys(SITES).filter(x=>x!==site).map(x=>`<option value="${x}">${SITES[x]}</option>`).join('')}</select><button class="danger" data-a="del" data-id="${a.id}">Wissen</button></div></div>`;
+  }).join(''):`<div class="empty">${site==='tweakers'?'Nog geen advertenties voor Tweakers. Maak er een aan, kopieer er een vanaf Marktplaats of Vinted met "Kopieer naar…", of importeer een advertentie van je account.':site==='vinted'?'Nog geen Vinted-artikelen. Log in via "Browser openen / inloggen" en klik daarna op "Artikelen importeren", maak een nieuw artikel aan, of kopieer er een vanaf Marktplaats of Tweakers met "Kopieer naar…".':'Nog geen advertenties. Maak er een aan, importeer een bestaande advertentie via zijn Marktplaats-link, of kopieer er een vanaf Vinted of Tweakers met "Kopieer naar…".'}</div>`;
 }
 let lastTxt='';
 async function showAuth(){
@@ -270,11 +301,102 @@ setInterval(()=>{ if(!$('#dlg').open&&!$('#ask').open&&!$('#auth').open) refresh
 function drawThumbs(){
   $('#thumbs').innerHTML=photos.map((p,i)=>`<div><img src="${p.file?`/photos/${editing}/${encodeURIComponent(p.file)}`:p.data}" alt=""><button type="button" data-rm="${i}" title="Verwijderen">×</button></div>`).join('');
 }
-function twMissing(a){ const t=a.tweakers||{}, out=[];
-  if(!(t.categoryId||t.productId)) out.push('categorie of product'); if(!t.state) out.push('staat');
-  if((a.priceType||'vraagprijs')==='vraagprijs'&&!a.price) out.push('prijs'); if(!(a.description||'').trim()) out.push('omschrijving'); return out; }
+const chip=(kind,label,fixed)=>`<span class="chip">${esc(label)}${fixed?'':` <button type="button" data-clear="${kind}" title="Weghalen">×</button>`}</span>`;
+async function getJson(url){ const r=await fetch(url); if(r.status===401){ showAuth(); return {error:'Niet ingelogd op het portaal.'}; } return r.json(); }
+const leaf=()=>(vi.catalogPath||[]).slice(-1)[0]||'';
+// Opzoeken bij de sites zelf (via de browser van het portaal): categorieën, producten en merken.
+const SEARCH={product:q=>'/api/tweakers/search?kind=product&q='+q, category:q=>'/api/tweakers/search?kind=category&q='+q,
+  mpCat:q=>'/api/marktplaats/search?q='+q, vCat:q=>'/api/vinted/search?kind=category&q='+q, vBrand:q=>'/api/vinted/search?kind=brand&catalog='+leaf()+'&q='+q};
+function showFound(kind,box,list,head){
+  found[kind]=list||[];
+  box.innerHTML=found[kind].length?(head?`<span>${esc(head)}</span>`:'')+found[kind].map((x,i)=>`<button type="button" data-pick="${kind}" data-i="${i}" ${x.ok===false?'disabled':''}>${esc(x.title)}<small>${esc(x.path||'')}${x.ok===false?' · niet toegestaan in Vraag & Aanbod':''}</small></button>`).join(''):(head?'':'Niets gevonden.');
+}
+function search(kind,q,box){
+  clearTimeout(timers[kind]); if(q.trim().length<2){ box.innerHTML=''; return; }
+  timers[kind]=setTimeout(async()=>{
+    const seq=formSeq; box.textContent='Zoeken…';
+    try{ const j=await getJson(SEARCH[kind](encodeURIComponent(q.trim()))); if(seq!==formSeq) return;
+      if(j.error) box.textContent=j.error; else showFound(kind,box,j.results); }
+    catch(e){ box.textContent='Zoeken lukt nu niet.'; }
+  },350);
+}
+// Voorstellen bij de titel: Marktplaats stelt zelf categorieën voor; voor Vinted zoekt het portaal op woorden uit de titel.
+async function suggest(kind){
+  const title=$('#frm').elements.title.value.trim(), box=$(kind==='mpCat'?'#mpCatRes':'#vCatRes'), seq=formSeq;
+  if(title.length<3){ box.innerHTML=''; return; }
+  const url=kind==='mpCat'?'/api/marktplaats/search?q='+encodeURIComponent(title):'/api/vinted/search?kind=suggest&q='+encodeURIComponent(title)+(editing?'&ad='+editing:'');
+  try{ const j=await getJson(url); if(seq!==formSeq||box.textContent==='Zoeken…') return;
+    if(j.error){ box.innerHTML=`<p class="note">${esc(j.error)}</p>`; return; }
+    const cur=(mp.categoryIds||[])[1], list=(j.results||[]).filter(x=>kind!=='mpCat'||x.l2!==cur);
+    showFound(kind,box,list,list.length?(kind==='mpCat'?(cur?'Andere voorstellen van Marktplaats bij deze titel:':'Marktplaats stelt voor bij deze titel:'):'Mogelijke categorieën bij deze titel (of zoek zelf):'):'');
+    if(!list.length) box.innerHTML='';
+  }catch(e){}
+}
+// Eén veld van een categorie: keuzelijst, meerkeuze, tekst, getal of ja/nee.
+function fieldHtml(d,vals,keep){
+  const lab=esc(d.label)+(d.required?' *':''), k=esc(d.key), has=x=>vals.map(String).includes(String(x));
+  if(d.type==='SINGLE_SELECT'){
+    const opts=d.options.slice(); if(keep) for(const x of vals) if(!opts.some(o=>String(o.value)===String(x))) opts.push({value:x,label:String(x)});
+    let html='', grp='';
+    for(const o of opts){ const g=o.group||''; if(g!==grp){ if(grp) html+='</optgroup>'; if(g) html+=`<optgroup label="${esc(g)}">`; grp=g; }
+      html+=`<option value="${esc(o.value)}" ${has(o.value)?'selected':''}>${esc(o.label)}</option>`; }
+    return `<label>${lab}<select data-attr="${k}"><option value="">— kies —</option>${html}${grp?'</optgroup>':''}</select></label>`;
+  }
+  if(d.type==='MULTI_SELECT') return `<details class="multi"><summary>${lab}${d.limit?' (hooguit '+d.limit+')':''}: <b data-sum></b></summary><div class="opts" data-limit="${d.limit||0}">${d.options.map(o=>`<label><input type="checkbox" data-attr="${k}" value="${esc(o.value)}" ${has(o.value)?'checked':''}> ${esc(o.label)}</label>`).join('')}</div></details>`;
+  if(d.type==='BOOLEAN') return `<label style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" data-attr="${k}" value="true" style="width:auto" ${has('true')?'checked':''}> ${lab}</label>`;
+  return `<label>${lab}${d.unit?' ('+esc(d.unit)+')':''}<input data-attr="${k}" value="${esc(vals[0]??'')}" ${d.max?`maxlength="${d.max}"`:''} ${d.type==='NUMERIC'?'inputmode="decimal"':''}></label>`;
+}
+function syncMulti(){ document.querySelectorAll('#frm details.multi').forEach(d=>{
+  const cb=[...d.querySelectorAll('input[type=checkbox]')], on=cb.filter(c=>c.checked), lim=+d.querySelector('.opts').dataset.limit||0;
+  d.querySelector('[data-sum]').textContent=on.length?on.map(c=>c.parentElement.textContent.trim()).join(', '):'geen';
+  cb.forEach(c=>{ c.disabled=!!lim&&on.length>=lim&&!c.checked; }); }); }
+function readAttrs(box){ const out={}; box.querySelectorAll('[data-attr]').forEach(e=>{ const k=e.dataset.attr; out[k]=out[k]||[];
+  if(e.type==='checkbox'){ if(e.checked) out[k].push(e.value); } else if(e.value.trim()) out[k].push(e.value.trim()); }); return out; }
+const failed=(msg,which,kept)=>`<p class="note">${esc(msg)} ${kept?'Wat er al was ingevuld blijft bewaard.':''}<button type="button" data-retry="${which}">Opnieuw proberen</button></p>`;
+
+function drawMp(){
+  const has=(mp.categoryIds||[]).length===2;
+  $('#mpCatSel').innerHTML=has?chip('mpCat',mp.category||('categorie '+mp.categoryIds[1]))+(mp.guess?'<p class="note" style="margin-top:6px">Dit is een voorstel van Marktplaats bij de titel. Klopt het, klik dan op Opslaan; anders kies je hieronder een andere categorie.</p>':''):'';
+  $('#mpCatQ').parentElement.hidden=has&&!mp.guess; $('#mpCatQ').value=''; $('#mpCatRes').innerHTML='';
+}
+async function loadMpAttrs(){
+  const box=$('#mpAttrs'), ids=(mp.categoryIds||[]).slice(); defs.mp=null; if(ids.length!==2){ box.innerHTML=''; return; }
+  const seq=formSeq; box.innerHTML='<p class="hint">Kenmerken van deze categorie ophalen…</p>';
+  let j; try{ j=await getJson(`/api/marktplaats/attributes?l1=${ids[0]}&l2=${ids[1]}&bucket=${encodeURIComponent(mp.bucketId||'')}`+(editing?'&ad='+editing:'')); }catch(e){ j={error:'Ophalen lukt nu niet.'}; }
+  if(seq!==formSeq||ids[1]!==(mp.categoryIds||[])[1]) return;
+  if(j.error){ box.innerHTML=failed(j.error,'mp',!mp.changed); return; }
+  defs.mp=j.attributes;
+  const vals={}; for(const a of j.prefill||[]) vals[a.key]=a.values;
+  for(const a of mp.attributes||[]) if((a.values||[]).length) vals[a.key]=a.values;
+  box.innerHTML=j.attributes.length?'<p class="hint">Kenmerken (optioneel, tenzij er een * bij staat). Wat je leeg laat, vult Marktplaats bij het plaatsen soms zelf in op basis van de titel.</p>'+j.attributes.map(d=>fieldHtml(d,vals[d.key]||[],!mp.changed)).join(''):'';
+  syncMulti();
+}
+function drawVi(){
+  const has=!!leaf(), brand=!!(vi.brandId&&vi.brandTitle);
+  $('#vCatSel').innerHTML=has?chip('vCat',vi.category||('categorie '+leaf())):'';
+  $('#vCatQ').parentElement.hidden=has; $('#vCatQ').value=''; if(has) $('#vCatRes').innerHTML='';
+  $('#vBrandBox').hidden=!has||!!(defs.vi&&!defs.vi.brand);
+  $('#vBrandSel').innerHTML=brand?chip('vBrand',vi.brandTitle):'';
+  $('#vBrandQ').parentElement.hidden=brand; $('#vBrandQ').value=''; if(brand) $('#vBrandRes').innerHTML='';
+}
+async function loadViAttrs(){
+  const box=$('#vAttrs'), id=leaf(); defs.vi=null; drawVi(); if(!id){ box.innerHTML=''; return; }
+  const seq=formSeq; box.innerHTML='<p class="hint">Velden van deze categorie ophalen bij Vinted…</p>';
+  let j; try{ j=await getJson(`/api/vinted/attributes?catalog=${id}&title=${encodeURIComponent($('#frm').elements.title.value.trim())}`+(editing?'&ad='+editing:'')); }catch(e){ j={error:'Ophalen lukt nu niet.'}; }
+  if(seq!==formSeq||id!==leaf()) return;
+  if(j.error){ box.innerHTML=failed(j.error,'vi',!vi.changed); return; }
+  defs.vi=j; const pre=j.prefill||{}, vals={};
+  for(const a of pre.attributes||[]) vals[a.code]=a.ids;
+  for(const a of vi.attributes||[]) if((a.ids||[]).length) vals[a.code]=a.ids;
+  if(!vi.brandId&&pre.brandId){ vi.brandId=pre.brandId; vi.brandTitle=pre.brandTitle; }
+  if(!(vi.colorIds||[]).length&&(pre.colorIds||[]).length) vi.colorIds=pre.colorIds;
+  const sw=c=>/^#?[0-9a-f]{3,8}$/i.test(c.hex||'')?`<span class="sw" style="background:#${c.hex.replace('#','')}"></span>`:'';
+  box.innerHTML=j.attributes.map(d=>fieldHtml(Object.assign({},d,{label:d.key==='condition'?'Staat':d.label}),vals[d.key]||[],!vi.changed)).join('')
+    +(j.color?`<details class="multi"><summary>Kleur (hooguit 2): <b data-sum></b></summary><div class="opts" data-limit="2">${j.colors.map(c=>`<label><input type="checkbox" data-color value="${c.id}" ${(vi.colorIds||[]).includes(c.id)?'checked':''}> ${sw(c)}${esc(c.title)}</label>`).join('')}</div></details>`:'');
+  syncMulti(); drawVi();
+  if(j.brand&&!vi.brandId&&(j.brandSuggest||[]).length) showFound('vBrand',$('#vBrandRes'),j.brandSuggest,'Misschien dit merk?');
+}
 function drawTw(){
-  const chip=(kind,label,fixed)=>`<span class="chip">${esc(label)}${fixed?'':` <button type="button" data-clear="${kind}" title="Weghalen">×</button>`}</span>`;
   $('#twProdSel').innerHTML=tw.productId?chip('product',tw.productTitle||('product '+tw.productId)):'';
   $('#twCatSel').innerHTML=tw.categoryId?chip('category',(tw.categoryTitle||('categorie '+tw.categoryId))+(tw.productId?' (volgt uit het product)':''),!!tw.productId):'';
   $('#twProdQ').parentElement.hidden=!!tw.productId; $('#twCatQ').parentElement.hidden=!!tw.categoryId;
@@ -283,45 +405,67 @@ function drawTw(){
   $('#twHint').textContent=(keep.length?'Voor '+keep.join(' en ')+' worden de keuzes van de geïmporteerde advertentie gebruikt.':'Verzending en betaling volgen je voorkeuren op Tweakers.')
     +' Tweakers wil een titel met alleen de productnaam (geen "nieuw", "sealed" of "te koop") en een Nederlandse tekst.';
 }
-function twSearch(kind,q,box){
-  clearTimeout(twTimer); if(q.trim().length<2){ box.innerHTML=''; return; }
-  twTimer=setTimeout(async()=>{
-    box.textContent='Zoeken…';
-    try{
-      const r=await fetch('/api/tweakers/search?kind='+kind+'&q='+encodeURIComponent(q.trim())); if(r.status===401){ showAuth(); return; }
-      const j=await r.json(); if(j.error){ box.textContent=j.error; return; }
-      twFound[kind]=j.results;
-      box.innerHTML=j.results.length?j.results.map((x,i)=>`<button type="button" data-pick="${kind}" data-i="${i}" ${x.ok?'':'disabled'}>${esc(x.title)}<small>${esc(x.path||'')}${x.ok?'':' · niet toegestaan in Vraag & Aanbod'}</small></button>`).join(''):'Niets gevonden.';
-    }catch(e){ box.textContent='Zoeken lukt nu niet.'; }
-  },350);
-}
-$('#twProdQ').addEventListener('input',e=>twSearch('product',e.target.value,$('#twProdRes')));
-$('#twCatQ').addEventListener('input',e=>twSearch('category',e.target.value,$('#twCatRes')));
+$('#twProdQ').addEventListener('input',e=>search('product',e.target.value,$('#twProdRes')));
+$('#twCatQ').addEventListener('input',e=>search('category',e.target.value,$('#twCatRes')));
+$('#mpCatQ').addEventListener('input',e=>search('mpCat',e.target.value,$('#mpCatRes')));
+$('#vCatQ').addEventListener('input',e=>search('vCat',e.target.value,$('#vCatRes')));
+$('#vBrandQ').addEventListener('input',e=>search('vBrand',e.target.value,$('#vBrandRes')));
+$('#frm').addEventListener('change',e=>{
+  if(e.target.matches('details.multi input')) syncMulti();
+  if(e.target.name==='mpDelivery'){ const b=$('#frm').elements.buyNow, pickup=e.target.value==='Ophalen'; b.disabled=pickup; if(pickup) b.checked=false; }  // Direct Kopen kan alleen met verzenden
+  // Titel ingevuld en nog geen categorie: meteen voorstellen ophalen.
+  if(e.target.name==='title'){ if(editSite==='marktplaats'&&((mp.categoryIds||[]).length!==2||mp.guess)) suggest('mpCat'); if(editSite==='vinted'&&!leaf()) suggest('vCat'); }
+});
 $('#frm').addEventListener('click',e=>{
-  const b=e.target.closest('button[data-pick],button[data-clear]'); if(!b) return;
-  if(b.dataset.clear==='product'){ delete tw.productId; delete tw.productTitle; }
-  if(b.dataset.clear==='category'){ delete tw.categoryId; delete tw.categoryTitle; }
-  if(b.dataset.pick){
-    const x=(twFound[b.dataset.pick]||[])[+b.dataset.i]; if(!x) return;
-    if(b.dataset.pick==='product'){
-      tw.productId=x.id; tw.productTitle=x.title; if(x.category){ tw.categoryId=x.category.id; tw.categoryTitle=x.category.title; }
-      const t=$('#frm').elements.title; if(!t.value.trim()) t.value=x.title.slice(0,100);
-    } else { tw.categoryId=x.id; tw.categoryTitle=x.title; }
+  const b=e.target.closest('button[data-pick],button[data-clear],button[data-retry]'); if(!b) return;
+  if(b.dataset.retry){ (b.dataset.retry==='mp'?loadMpAttrs:loadViAttrs)(); return; }
+  const c=b.dataset.clear, k=b.dataset.pick, x=k?(found[k]||[])[+b.dataset.i]:null; if(k&&!x) return;
+  if(c==='product'){ delete tw.productId; delete tw.productTitle; }
+  if(c==='category'){ delete tw.categoryId; delete tw.categoryTitle; }
+  if(k==='product'){
+    tw.productId=x.id; tw.productTitle=x.title; if(x.category){ tw.categoryId=x.category.id; tw.categoryTitle=x.category.title; }
+    const t=$('#frm').elements.title; if(!t.value.trim()) t.value=x.title.slice(0,100);
   }
-  drawTw();
+  if(k==='category'){ tw.categoryId=x.id; tw.categoryTitle=x.title; }
+  if(c==='product'||c==='category'||k==='product'||k==='category'){ drawTw(); return; }
+  if(c==='mpCat'||k==='mpCat'){
+    Object.assign(mp,k?{categoryIds:[x.l1,x.l2],bucketId:x.bucket,category:x.title}:{categoryIds:[],bucketId:'',category:''},{guess:false,changed:true});
+    drawMp(); loadMpAttrs(); if(c) suggest('mpCat'); return;
+  }
+  if(c==='vCat'||k==='vCat'){
+    Object.assign(vi,k?{catalogPath:x.ids,category:(x.path?x.path+' > ':'')+x.title}:{catalogPath:[],category:''},{changed:true});
+    loadViAttrs(); if(c) suggest('vCat'); return;
+  }
+  if(c==='vBrand'){ delete vi.brandId; delete vi.brandTitle; }
+  if(k==='vBrand'){ vi.brandId=x.id; vi.brandTitle=x.title; }
+  drawVi();
 });
 function openForm(ad){
-  editing=ad?ad.id:null; editSite=ad?siteOf(ad):(site==='tweakers'?'tweakers':'marktplaats'); const f=$('#frm'); f.reset(); applySite(f,editSite);
-  f.elements.title.maxLength=editSite==='tweakers'?100:60;
-  tw=Object.assign({},(ad&&ad.tweakers)||{}); twFound={};
+  formSeq++; editing=ad?ad.id:null; editSite=ad?siteOf(ad):site; const f=$('#frm'); f.reset(); applySite(f,editSite);
+  f.elements.title.maxLength=editSite==='marktplaats'?60:100;
+  tw=Object.assign({},(ad&&ad.tweakers)||{}); found={}; defs={};
   f.elements.twPriceType.value=ad&&['vraagprijs','notk','ruilen','gratis'].includes(ad.priceType)?ad.priceType:'vraagprijs';
   f.elements.twState.value=tw.state||''; f.elements.twAge.value=tw.age==null?'':tw.age; f.elements.twCosts.value=tw.deliveryCosts||'';
   f.elements.twWarranty.checked=!!tw.warranty; drawTw();
-  $('#frmTitle').textContent=ad?'Advertentie bewerken':'Nieuwe advertentie';
-  for(const k of ['title','description','price','priceType','category','mpUrl']) f.elements[k].value=(ad&&ad[k])||(k==='priceType'?'FIXED':'');
+  const live=!!(ad&&(ad.mpItemId||ad.mpUrl)), from=ad&&ad.hints&&SITES[ad.hints.site];
+  $('#frmTitle').textContent=(ad?(live?'Advertentie bewerken':'Concept bewerken'):'Nieuwe advertentie')+' · '+siteName(editSite);
+  $('#copyHint').hidden=!from||live;
+  $('#copyHint').textContent=from?`Gekopieerd van ${from}. Controleer de gegevens en klik op Opslaan; daarna zet je hem met Plaatsen op ${siteName(editSite)}.`:'';
+  for(const k of ['title','description','price','priceType','mpUrl']) f.elements[k].value=(ad&&ad[k])||(k==='priceType'?'FIXED':'');
   if(![...f.elements.priceType.options].some(o=>o.value===f.elements.priceType.value)) f.elements.priceType.value='OTHER';
-  f.elements.buyNow.checked=!ad||ad.buyNow!==false;
+  const dl=f.elements.mpDelivery; [...dl.querySelectorAll('[data-extra]')].forEach(o=>o.remove());
+  if(ad&&ad.deliveryMethod&&![...dl.options].some(o=>o.value===ad.deliveryMethod)) dl.insertAdjacentHTML('beforeend',`<option data-extra>${esc(ad.deliveryMethod)}</option>`);
+  dl.value=(ad&&ad.deliveryMethod)||'Ophalen of Verzenden';
+  f.elements.buyNow.checked=(!ad||ad.buyNow!==false)&&dl.value!=='Ophalen'; f.elements.buyNow.disabled=dl.value==='Ophalen';
+  mp={categoryIds:(ad&&ad.categoryIds)||[],bucketId:(ad&&ad.bucketId)||'',category:(ad&&ad.category)||'',guess:!!(ad&&ad.categoryGuess),attributes:(ad&&ad.attributes)||[]};
+  vi=Object.assign({attributes:[],colorIds:[],packageSizeId:1},(ad&&ad.vinted)||{},{category:(ad&&ad.category)||''});
+  const pk=f.elements.vPackage; [...pk.querySelectorAll('[data-extra]')].forEach(o=>o.remove());
+  if(![...pk.options].some(o=>o.value===String(vi.packageSizeId))) pk.insertAdjacentHTML('beforeend',`<option data-extra value="${esc(vi.packageSizeId)}">Zoals op Vinted (formaat ${esc(vi.packageSizeId)})</option>`);
+  pk.value=String(vi.packageSizeId);
+  $('#mpAttrs').innerHTML=''; $('#vAttrs').innerHTML=''; $('#vCatRes').innerHTML=''; $('#vBrandRes').innerHTML='';
   photos=ad?(ad.photos||[]).map(file=>({file})):[]; drawThumbs(); $('#dlg').showModal();
+  if(editSite==='marktplaats'){ drawMp(); loadMpAttrs(); if(mp.categoryIds.length!==2||mp.guess) suggest('mpCat'); }
+  if(editSite==='vinted'){ loadViAttrs(); if(!leaf()) suggest('vCat'); }
 }
 $('#files').addEventListener('change',async e=>{
   for(const file of e.target.files){
@@ -334,12 +478,30 @@ $('#thumbs').addEventListener('click',e=>{ const i=e.target.dataset.rm; if(i!==u
 $('#btnCancel').onclick=()=>$('#dlg').close();
 $('#frm').addEventListener('submit',async e=>{
   e.preventDefault(); const f=e.target, body={id:editing,photos};
-  for(const k of ['title','description','price','priceType','category','mpUrl']) body[k]=f.elements[k].value;
-  body.buyNow=f.elements.buyNow.checked;
+  for(const k of ['title','description','price','priceType','mpUrl']) body[k]=f.elements[k].value;
   if(editSite==='tweakers'){
     const age=parseInt(f.elements.twAge.value,10);
-    body.site='tweakers'; body.priceType=f.elements.twPriceType.value; body.category=tw.categoryTitle||''; delete body.buyNow;
+    body.site='tweakers'; body.priceType=f.elements.twPriceType.value; body.category=tw.categoryTitle||'';
     body.tweakers=Object.assign({},tw,{state:f.elements.twState.value,age:Number.isFinite(age)&&age>=0?age:null,warranty:f.elements.twWarranty.checked,deliveryCosts:f.elements.twCosts.value});
+  } else if(editSite==='vinted'){
+    const out=Object.assign({},vi,{packageSizeId:+f.elements.vPackage.value||1}); delete out.category; delete out.changed;
+    if(defs.vi){
+      const vals=readAttrs($('#vAttrs')), known=new Set(defs.vi.attributes.map(d=>d.key));
+      out.attributes=defs.vi.attributes.filter(d=>(vals[d.key]||[]).length).map(d=>({code:d.key,ids:vals[d.key].map(Number)}))
+        .concat(vi.changed?[]:(vi.attributes||[]).filter(a=>!known.has(a.code)));
+      out.required=defs.vi.attributes.filter(d=>d.required).map(d=>({code:d.key,label:d.key==='condition'?'staat':d.label.toLowerCase()}));
+      if(defs.vi.color) out.colorIds=[...document.querySelectorAll('#vAttrs [data-color]:checked')].map(c=>+c.value);
+      if(!defs.vi.brand){ delete out.brandId; delete out.brandTitle; }
+    } else if(vi.changed){ out.attributes=[]; delete out.required; }
+    body.site='vinted'; body.priceType='FIXED'; body.category=vi.category||''; body.vinted=out;
+  } else {
+    body.buyNow=f.elements.buyNow.checked; body.deliveryMethod=f.elements.mpDelivery.value; body.category=mp.category||''; body.categoryGuess=false;  // opslaan bevestigt een voorgestelde categorie
+    if(mp.changed||editing){ body.categoryIds=mp.categoryIds||[]; body.bucketId=mp.bucketId||''; }
+    if(defs.mp){
+      const vals=readAttrs($('#mpAttrs')), known=new Set(defs.mp.map(d=>d.key));
+      body.attributes=defs.mp.filter(d=>(vals[d.key]||[]).length).map(d=>({key:d.key,label:d.label,type:d.type,values:vals[d.key]}))
+        .concat(mp.changed?[]:(mp.attributes||[]).filter(a=>!known.has(a.key)));
+    } else if(mp.changed) body.attributes=[];
   }
   const r=await api('/api/ads',body); if(!r.error) $('#dlg').close();
 });
@@ -369,10 +531,19 @@ $('#job').addEventListener('click',e=>{ const j=e.target.dataset.j; if(j) api('/
 $('#ads').addEventListener('click',async e=>{
   const {a,id}=e.target.dataset; if(!a) return; const ad=state.ads.find(x=>x.id===id);
   if(a==='edit') openForm(ad);
-  if(a==='copy'){ const r=await api(`/api/ads/${id}/copy`,{site:'tweakers'}); if(r.ad){ site='tweakers'; try{ localStorage.setItem('portaal-tab',site); }catch(e){} render(); openForm(r.ad); } }
   if(a==='del'&&await ask(`"${ad.title}" uit het portaal wissen? De advertentie op ${siteName(siteOf(ad))} blijft staan.`,{ok:'Wissen'})) api(`/api/ads/${id}/delete`);
   // Eén klik is genoeg: het portaal telt eerst 5 seconden af (Annuleren kan), daarna gaat alles vanzelf.
   if(a==='repost') api(`/api/ads/${id}/repost`);
+});
+// Kopiëren naar een andere site: maakt daar een concept (er wordt niets geplaatst) en opent het om na te lopen.
+$('#ads').addEventListener('change',async e=>{
+  const id=e.target.dataset.copy, to=e.target.value; if(!id||!SITES[to]) return;
+  e.target.disabled=true; e.target.options[0].textContent='Bezig met kopiëren…'; e.target.value='';
+  const r=await api(`/api/ads/${id}/copy`,{site:to}); e.target.disabled=false; e.target.options[0].textContent='Kopieer naar…';
+  if(!r.ad) return;
+  site=to; try{ localStorage.setItem('portaal-tab',site); }catch(e){} render();
+  if(r.existing) await ask(`Deze advertentie staat al op het tabblad ${siteName(to)}. Die wordt nu geopend; er is geen tweede aangemaakt.`,{noCancel:true});
+  openForm(r.ad);
 });
 </script>
 </body>

@@ -6,10 +6,17 @@ plaatsen) zonder dat je verder iets hoeft te doen.
 
 - Bewaart titel, beschrijving, prijs, categorie, kenmerken en foto's lokaal in `data/`.
 - Importeert bestaande advertenties van je account.
+- **Kopieer naar…**: zet een advertentie van de ene site als concept klaar voor een andere (Marktplaats, Vinted
+  en Tweakers, in elke richting). Zie [Kopiëren tussen de sites](#kopiëren-tussen-de-sites).
 - **Herplaatsen**: één klik. Het portaal verwijdert de oude advertentie, kiest de categorie, vult
   het plaatsformulier in (inclusief gratis pakket en Direct Kopen) en plaatst de advertentie.
 - Kiest bij het verwijderen zelf de reden *Niet verkocht via Marktplaats* en zet het pakketformaat
   standaard op *Klein pakket*.
+- **Kenmerken zoals in het portaal.** Marktplaats vult bij het plaatsen zelf kenmerken in op basis van de titel
+  (bijvoorbeeld *Besturingssysteem: iOS* bij een Apple Watch-bandje). Wat jij hebt ingevuld gaat voor. Tekstvelden
+  en vinkjes die niet in je advertentie staan, maakt het portaal weer leeg; een keuzelijst kan op Marktplaats niet
+  terug naar leeg, dus dat meldt het portaal alleen in het logboek. Kies bij *Bewerken* zelf een waarde als je iets
+  anders wilt.
 - **Automatisch plaatsen** (optie onderaan het portaal, standaard aan): het portaal klikt zelf op
   *Plaats je advertentie*, zodat je de browser alleen nog nodig hebt om in te loggen of als
   Marktplaats om een extra controle vraagt. Vooraf controleert het portaal of titel, beschrijving en
@@ -39,6 +46,49 @@ dan stopt de taak zonder iets te plaatsen.
 > **Let op:** Marktplaats kan accounts blokkeren voor het herhaaldelijk verwijderen en opnieuw
 > plaatsen van advertenties. Gebruik dit met mate en op eigen risico.
 
+## Kopiëren tussen de sites
+
+Bij elke advertentie staat **Kopieer naar…** met de twee andere sites. Daarmee maak je op het andere tabblad een
+*concept*: er wordt op dat moment nog niets geplaatst. Het concept opent meteen, zodat je het kunt nalopen. Na
+*Opslaan* zet je het met *Plaatsen* op de andere site.
+
+Wat er meegaat:
+
+- titel (ingekort op een woordgrens als de andere site minder tekens toelaat: Marktplaats 60, Vinted en Tweakers
+  100), beschrijving, prijs en foto's;
+- de **staat**, vertaald naar wat de andere site kent (bijvoorbeeld *Zo goed als nieuw* op Marktplaats wordt
+  *Very good* op Vinted en *Goed* op Tweakers; *Nieuw* wordt op Vinted *nieuw met prijskaartje* als de tekst iets
+  noemt als *sealed*, *geseald*, *verzegeld* of *nieuw in doos*, en anders *nieuw zonder prijskaartje*);
+- **merk**, **kleur** en **maat**, voor zover de categorie op de andere site die velden en waarden heeft;
+- het **prijstype** tussen Marktplaats en Tweakers (bieden wordt n.o.t.k., gratis blijft gratis).
+
+De categorie verschilt per site:
+
+- **Marktplaats** stelt zelf een categorie voor bij de titel. Dat voorstel staat in het concept, maar je moet het
+  eerst bevestigen (openen en *Opslaan*, of een andere categorie kiezen). Tot die tijd staat er *nog te doen:
+  categorie controleren* en is *Plaatsen* uitgeschakeld.
+- **Vinted** stelt niets voor. Je zoekt de categorie in het formulier (in de taal van je Vinted-account); het
+  portaal toont categorieën waarvan de naam woorden uit je titel bevat. Daarna haalt het portaal bij Vinted op
+  welke velden die categorie heeft (staat, maat, materiaal, merk, kleur) en welke verplicht zijn.
+- **Tweakers**: je kiest een categorie of product met het zoekveld.
+
+Het portaal **onthoudt je keuze**: kopieer je later nog iets uit dezelfde categorie naar dezelfde site, dan staat
+de categorie er meteen in en hoef je niets meer te bevestigen. Die koppelingen staan in `data/category-map.json`.
+
+Verder:
+
+- Een concept waar nog iets aan ontbreekt, toont *nog te doen: …*; *Plaatsen* werkt pas als het compleet is.
+- **Geen dubbele advertenties.** Staat de advertentie al op het andere tabblad, dan opent *Kopieer naar…* die in
+  plaats van een tweede te maken. En staat er op de site zelf al een actieve advertentie met dezelfde titel, dan
+  koppelt *Plaatsen* het concept daaraan zonder iets nieuws te plaatsen.
+- De beschrijving wordt niet vertaald of aangepast. Tweakers wil een Nederlandse tekst en alleen de productnaam
+  in de titel; pas dat zo nodig zelf aan in het concept.
+- Het opzoeken van categorieën en velden gaat via de browser van het portaal, met je eigen ingelogde sessie.
+  Loopt daar net een taak, of ben je uitgelogd, dan meldt het formulier dat en probeer je het daarna opnieuw.
+
+Op de tabbladen Marktplaats en Vinted kun je met **Nieuwe advertentie** op dezelfde manier een advertentie vanaf
+nul maken: categorie zoeken, kenmerken invullen, plaatsen.
+
 ## Vinted
 
 Het portaal heeft een apart tabblad **Vinted**. Daar importeer je de actieve artikelen van je
@@ -50,6 +100,10 @@ Ook Vinted kan accounts beperken bij het herhaaldelijk verwijderen en opnieuw pl
 Vinted vult op het formulier soms zelf kenmerken in (bijvoorbeeld *materiaal*, op basis van foto's en titel).
 Wat niet in je oorspronkelijke artikel stond, haalt het portaal bij aanbevolen velden weer weg en meldt het in
 het logboek, zodat het nieuwe artikel gelijk is aan het oude.
+Met **Nieuwe advertentie** of **Kopieer naar… → Vinted** maak je een nieuw artikel: je kiest de categorie, en het
+formulier toont de velden die Vinted daar vraagt (staat, maat, merk, kleur, materiaal) en het pakketformaat
+(standaard *Klein*). Staat de sessie van de Vinted-pagina al een tijd open en is die verlopen, dan laadt het
+portaal de pagina eerst opnieuw voordat het je vraagt om in te loggen.
 
 ## Tweakers (Vraag & Aanbod)
 
@@ -58,8 +112,9 @@ Het tabblad **Tweakers** werkt met advertenties in Vraag & Aanbod:
 - **Nieuwe advertentie**: titel, omschrijving, prijs (vraagprijs, n.o.t.k., ruilen of gratis), staat, leeftijd,
   garantie, verzendkosten en foto's. Categorie en (optioneel) het product uit de Pricewatch kies je met een
   zoekveld dat rechtstreeks in Tweakers zoekt. Verzending en betaling volgen je voorkeuren op Tweakers.
-- **Naar Tweakers** (knop bij elke advertentie op de tabbladen Marktplaats en Vinted): maakt een concept voor
-  Tweakers met dezelfde titel, tekst, prijs en foto's. Vul daarna categorie en staat in en klik op *Plaatsen*.
+- **Kopieer naar… → Tweakers** (bij elke advertentie op de tabbladen Marktplaats en Vinted): maakt een concept
+  voor Tweakers met dezelfde titel, tekst, prijs, foto's en staat. Kies daarna een categorie of product en klik op
+  *Plaatsen*. Zie [Kopiëren tussen de sites](#kopiëren-tussen-de-sites).
 - **Importeren**: alle actieve advertenties van je account, of één advertentie via zijn link. Dat laatste werkt
   ook voor een verlopen advertentie; die komt dan als concept in het portaal.
 - **Plaatsen / Herplaatsen**: het portaal vult het formulier in, klikt op *Advertentie opslaan* en meldt
@@ -165,6 +220,7 @@ opslaan** wordt de paginastructuur in `data/diagnose.json` gezet om de koppeling
 python3 tests/test_herplaatsen.py
 ```
 
-Dit speelt het herplaatsen na met een nep-browser (geen echte site, geen account nodig) en controleert
-onder meer dat er niets wordt geplaatst als het verwijderen mislukt, en dat de weekregel van Tweakers wordt
-gevolgd.
+Dit speelt het herplaatsen en kopiëren na met een nep-browser (geen echte site, geen account nodig) en
+controleert onder meer dat er niets wordt geplaatst als het verwijderen mislukt, dat de weekregel van Tweakers
+wordt gevolgd, dat een kopie de juiste staat, kleur, merk en maat meekrijgt en dat een voorgestelde categorie
+eerst bevestigd moet worden.

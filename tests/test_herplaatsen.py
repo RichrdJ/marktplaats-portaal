@@ -23,6 +23,7 @@ p.PHOTOS = os.path.join(TMP, "photos")
 p.ADS_FILE = os.path.join(TMP, "ads.json")
 p.SETTINGS_FILE = os.path.join(TMP, "settings.json")
 p.LOG_FILE = os.path.join(TMP, "log.jsonl")
+p.CATEGORY_MAP_FILE = os.path.join(TMP, "category-map.json")
 
 
 class FakeTime:
@@ -182,10 +183,37 @@ class MarktplaatsTest(unittest.TestCase):
 
     def test_nieuwe_advertentie_zonder_oude(self):
         ad_id = self.ad(item_id="")
-        site = FakeMarktplaats([("m2400000002", "Fiets")])  # zelfde titel van een andere advertentie blijft staan
+        site = FakeMarktplaats([("m2400000002", "Bank")])
         self.run_job(site, ad_id)
         self.assertEqual(len(site.ads), 2)
         self.assertEqual(site.delete_clicks, 0)
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "m2500000001")
+
+    def test_concept_met_titel_van_een_bestaande_advertentie_wordt_alleen_gekoppeld(self):
+        # Bijvoorbeeld een kopie vanaf Vinted van iets dat al op Marktplaats staat: geen tweede advertentie ernaast.
+        ad_id = self.ad(item_id="")
+        site = FakeMarktplaats([("m2400000002", "Fiets")])
+        self.run_job(site, ad_id)
+        self.assertEqual(len(site.ads), 1)
+        self.assertEqual(site.submit_clicks + site.delete_clicks, 0)
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "m2400000002")
+        self.assertIn("nu gekoppeld", self.msgs())
+
+    def test_concept_naast_een_al_gekoppelde_advertentie_met_dezelfde_titel_wordt_wel_geplaatst(self):
+        self.ad(item_id="m2400000002")  # de bestaande advertentie hoort al bij een andere regel in het portaal
+        ad_id = self.ad(item_id="")
+        site = FakeMarktplaats([("m2400000002", "Fiets")])
+        self.run_job(site, ad_id)
+        self.assertEqual(len(site.ads), 2)
+        self.assertEqual(site.delete_clicks, 0)
+
+    def test_voorgestelde_categorie_moet_eerst_bevestigd_worden(self):
+        ad_id = self.ad(item_id="", categoryIds=[1826, 3041], bucketId="199", category="Sieraden > Smartwatches", categoryGuess=True)
+        site = FakeMarktplaats([])
+        with self.assertRaises(RuntimeError):
+            self.run_job(site, ad_id)
+        self.assertEqual(site.submit_clicks, 0)
+        self.assertEqual(site.ads, [])
 
     def test_verwijdervenster_opent_pas_bij_tweede_poging(self):
         ad_id = self.ad()
@@ -286,6 +314,8 @@ class FakeVinted:
         self.clicks = []
         self.next_id = 9000000001
         self.title = ""
+        self.expired = False  # sessie van de pagina verlopen: opnieuw laden ververst die
+        self.loads = 0
 
     def url(self):
         return self.location
@@ -293,6 +323,8 @@ class FakeVinted:
     def goto(self, url):
         self.location = url
         self.modal = False
+        self.expired = False
+        self.loads += 1
 
     def close(self):
         pass
@@ -312,7 +344,7 @@ class FakeVinted:
         if js.startswith(p.V_FETCH):
             path = json.loads(js[len(p.V_FETCH) + 1:-1])
             if path == "/api/v2/users/current":
-                return {"user": {"id": 42}}
+                return {"__status": 401} if self.expired else {"user": {"id": 42}}
             if path.startswith("/api/v2/wardrobe/42/items"):
                 return {"items": [dict(i) for i in self.items]}
             m = re.match(r"^/api/v2/item_upload/items/(\d+)$", path)
@@ -398,6 +430,71 @@ class VintedTest(unittest.TestCase):
         site = FakeVinted([{"id": 8000000077, "title": "Jas"}])
         self.run_job(site, ad_id)
         self.assertEqual([i["id"] for i in site.items], [9000000001])
+
+    def concept(self, title="Jas", **vinted):
+        """Een concept (bijvoorbeeld een kopie vanaf Marktplaats) dat compleet is voor Vinted."""
+        ad = p.upsert_ad({"site": "vinted", "title": title, "description": "Tekst", "price": "10,00", "mpUrl": "",
+                          "vinted": dict({"catalogPath": [2994, 3004, 3032], "attributes": [{"code": "condition", "ids": [2]}],
+                                          "required": [{"code": "condition", "label": "staat"}]}, **vinted)})
+        p.update_ad(ad["id"], photos=["a.jpg"])
+        return ad["id"]
+
+    def test_concept_wordt_geplaatst_zonder_tussenkomst(self):
+        ad_id = self.concept()
+        site = FakeVinted([{"id": 8000000002, "title": "Broek"}])
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, ["upload"])
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "9000000001")
+        self.assertNotIn("action", [s["kind"] for s in p.JOB["steps"]])
+
+    def test_concept_met_titel_van_een_bestaand_artikel_wordt_alleen_gekoppeld(self):
+        ad_id = self.concept()
+        site = FakeVinted([{"id": 8000000005, "title": "Jas"}])
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, [])
+        self.assertEqual(len(site.items), 1)
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "8000000005")
+        self.assertIn("nu gekoppeld", self.msgs())
+
+    def test_onvolledig_concept_wordt_geweigerd(self):
+        ad_id = self.concept(attributes=[])  # de verplichte staat ontbreekt
+        site = FakeVinted([])
+        with self.assertRaises(RuntimeError) as err:
+            self.run_job(site, ad_id)
+        self.assertIn("staat", str(err.exception))
+        self.assertEqual(site.clicks, [])
+        self.assertEqual(p.missing_for(p.get_ad(self.concept("Trui", catalogPath=[]))), ["categorie"])
+
+    def test_verlopen_sessie_wordt_ververst_zonder_opnieuw_inloggen(self):
+        site = FakeVinted([])
+        site.expired = True
+        self.assertEqual(p.vinted_login(site), 42)
+        self.assertEqual(site.loads, 1)
+        self.assertNotIn("action", [s["kind"] for s in p.JOB["steps"]])
+
+    def test_maat_staat_onder_een_ander_tabblad(self):
+        class Grid:  # het maatveld: tegels per tabblad (S/M/L, EU, UK); alleen de tegels van het gekozen tabblad bestaan
+            tab, clicks = 0, 0
+
+            def try_eval(self, js, default=None):
+                if "grid-chips" in js:
+                    if js.endswith(".length"):
+                        return 3
+                    Grid.tab = int(re.search(r"\[(\d+)\]\)$", js).group(1))
+                    return True
+                return [10, 10] if Grid.tab == 2 else None
+
+            def cmd(self, method, params=None):
+                Grid.clicks += params["type"] == "mousePressed"
+
+        self.assertTrue(p.v_grid_pick(Grid(), "size", 1943))
+        self.assertEqual((Grid.tab, Grid.clicks), (2, 1))
+
+        class Empty(Grid):  # de maat bestaat op geen enkel tabblad
+            def try_eval(self, js, default=None):
+                return 0 if js.endswith(".length") else None
+
+        self.assertFalse(p.v_grid_pick(Empty(), "size", 1))
 
 
 class FakeTweakers:
@@ -700,5 +797,326 @@ class TweakersTest(unittest.TestCase):
         self.assertFalse(p.tw_waiting({"status": "inactief", "buttons": []}))
 
 
+MP_FORM = {"reactData": {"category": {"l1Id": 1826, "l2Id": 3041, "bucketId": 199}, "attributeDetails": {"attributes": {
+    "singleSelect": [
+        {"key": "condition", "label": "Conditie", "mandatory": False, "editable": True,
+         "values": [{"key": k, "value": k} for k in ("Nieuw", "Zo goed als nieuw", "Gebruikt")]},
+        {"key": "color", "label": "Kleur", "mandatory": False, "editable": True, "values": [{"key": k, "value": k} for k in ("Blauw", "Grijs", "Zwart")]},
+        {"key": "size", "label": "Maat", "mandatory": True, "editable": True, "values": [{"key": k, "value": k} for k in ("S", "M", "L")]},
+        {"key": "sellerType", "label": "Verkoper", "mandatory": False, "editable": False, "values": []}],
+    "multiSelect": [{"key": "measures", "label": "Metingen", "mandatory": False, "editable": True, "values": [{"key": "GPS", "value": "GPS"}]}],
+    "numeric": [{"key": "length", "label": "Lengte", "mandatory": False, "editable": True, "unit": "cm"}],
+    "text": [{"key": "brand", "label": "Merk", "mandatory": False, "editable": True, "maxLength": 64}],
+    "boolean": [], "hidden": []}}}}
+V_TREE = [
+    {"id": 2994, "title": "Electronics", "catalogs": [{"id": 3004, "title": "Wearables", "catalogs": [
+        {"id": 3031, "title": "Fitness trackers", "catalogs": []}, {"id": 3032, "title": "Replacement bands", "catalogs": []},
+        {"id": 3035, "title": "Smartwatches", "catalogs": []}]}]},
+    {"id": 2309, "title": "Books & Media", "catalogs": [{"id": 5427, "title": "Colouring, puzzle & activity books", "catalogs": []},
+                                                        {"id": 5428, "title": "Activity books for kids", "catalogs": []}]},
+    {"id": 1904, "title": "Women", "catalogs": [{"id": 4, "title": "Clothing", "catalogs": [{"id": 178, "title": "Mini-dresses", "catalogs": []}]}]}]
+V_BRANDS = [{"id": 15613, "title": "Appel's"}, {"id": 54661, "title": "Apple"}, {"id": 900001, "title": "Polaroid"}, {"id": 900002, "title": "Polar"}]
+
+
+def v_fields(catalog):
+    states = [(6, "New with tags"), (1, "New without tags"), (2, "Very good"), (3, "Good"), (4, "Satisfactory")] + ([] if catalog == 178 else [(7, "Not fully functional")])
+    out = [{"code": "brand", "value_ids": None}, {"code": "color", "value_ids": None},
+           {"code": "condition", "configuration": {"title": "Condition", "required": True, "selection_type": "single", "selection_limit": 1,
+                                                   "options": [{"id": 1, "title": "Condition", "type": "group", "options": [{"id": i, "title": t} for i, t in states]}]}},
+           {"code": "material", "configuration": {"title": "Material (recommended)", "required": False, "selection_type": "multi", "selection_limit": 3,
+                                                  "options": [{"id": 1, "title": "Material", "type": "group", "options": [{"id": 149, "title": "Acrylic"}]}]}}]
+    if catalog == 178:
+        out.append({"code": "size", "configuration": {"title": "Size", "required": True, "selection_type": "single", "options": [
+            {"id": 80, "title": "S/M/L", "type": "group", "options": [{"id": 1738, "title": "S"}, {"id": 1739, "title": "M"}]},
+            {"id": 82, "title": "EU", "type": "group", "options": [{"id": 1943, "title": "EU 36"}]}]}})
+    return {"code": 0, "attributes": out}
+
+
+class FakeLookup:
+    """Speelt het opzoekwerk na dat het formulier in het portaal bij de sites doet: categorieën, velden, merken en kleuren."""
+
+    def __init__(self, host):
+        self.location = "https://www.%s/" % host
+        self.calls = []
+        self.loads = 0
+        self.expired = False
+        self.logged_in = True
+        self.suggestions = [{"id": 3041, "name": "Smartwatches", "parentId": 1826, "parentName": "Sieraden, Tassen en Uiterlijk", "bucketId": 199, "bucketName": "Horloges"},
+                            {"id": 3042, "name": "Activity trackers", "parentId": 1826, "parentName": "Sieraden, Tassen en Uiterlijk", "bucketId": 199, "bucketName": "Horloges"}]
+
+    def url(self):
+        return self.location
+
+    def goto(self, url):
+        self.location = url
+        self.loads += 1
+        self.expired = False
+
+    def close(self):
+        pass
+
+    def eval(self, js):
+        if js.startswith(p.V_FETCH):
+            path = json.loads(js[len(p.V_FETCH) + 1:-1])
+            self.calls.append(path.split("?")[0])
+            if path.startswith("/plaats/api/v1/categories/suggestion"):
+                return self.suggestions if self.logged_in else {"__status": 401}
+            if path == "/api/v2/item_upload/catalogs":
+                return {"catalogs": V_TREE}
+            if path.startswith("/api/v2/item_upload/brands"):
+                kw = re.search(r"keyword=([^&]*)", path).group(1).replace("%20", " ").lower()
+                return {"brands": [b for b in V_BRANDS if kw[:3] in b["title"].lower()]}
+            if path == "/api/v2/item_upload/colors":
+                return {"colors": [{"id": 1, "title": "Black", "hex": "000000"}, {"id": 9, "title": "Blue", "hex": "007aff"}]}
+        if js.startswith(p.V_POST):
+            self.calls.append("velden")
+            if self.expired:
+                return {"__status": 401}
+            return v_fields(int(re.search(r'"value": \[(\d+)\]', js).group(1)))
+        if js.startswith("fetch("):
+            self.calls.append("formulier")
+            return ("<html><script>window.__CONFIG__ = %s;</script></html>" % json.dumps(MP_FORM)) if self.logged_in else "<html>Inloggen</html>"
+        raise AssertionError("Onverwacht script in de test: %s" % js[:80])
+
+
+class KopierenTest(unittest.TestCase):
+    """Advertenties kopiëren tussen Marktplaats, Vinted en Tweakers: wat gaat er mee en wat moet je nog bevestigen."""
+
+    def setUp(self):
+        p.time = FakeTime()
+        p.save_ads([])
+        p.CACHE.clear()
+        if os.path.exists(p.CATEGORY_MAP_FILE):
+            os.remove(p.CATEGORY_MAP_FILE)
+        p.JOB.update(state="idle", title="", steps=[], skip=False, cancel=False, canSkip=False)
+        self.mp, self.vinted = FakeLookup("marktplaats.nl"), FakeLookup("vinted.nl")
+        self.real_page = p.Page
+        p.Page = lambda host="marktplaats.nl", front=True: {"marktplaats.nl": self.mp, "vinted.nl": self.vinted}[host]
+
+    def tearDown(self):
+        p.Page = self.real_page
+
+    def on_vinted(self, title="Horlogebandje blauw nylon | S", state=1, catalog=(2994, 3004, 3032), extra=(), **more):
+        body = {"site": "vinted", "title": title, "description": "Zo goed als nieuw, met doos", "price": "25,00", "priceType": "FIXED",
+                "category": "Electronics > Wearables > Replacement bands", "mpUrl": p.VINTED + "/items/8000000001",
+                "photos": [{"name": "een.jpg", "data": "data:image/jpeg;base64,AAAA"}, {"name": "twee.jpg", "data": "data:image/jpeg;base64,BBBB"}],
+                "vinted": {"catalogPath": list(catalog), "brandId": 54661, "brandTitle": "Apple", "colorIds": [9, 3], "packageSizeId": 1,
+                           "attributes": [{"code": "condition", "ids": [state]}] + list(extra)}}
+        body.update(more)
+        return p.upsert_ad(body)["id"]
+
+    def on_marktplaats(self, title="Polar Ignite 2 in nette staat", condition="Zo goed als nieuw", extra=(), **more):
+        body = {"title": title, "description": "Te koop: Polar Ignite 2 activity tracker.", "price": "55,00", "priceType": "FIXED",
+                "category": "Sieraden, Tassen en Uiterlijk > Activity trackers", "categoryIds": [1826, 3042], "bucketId": "199",
+                "mpUrl": p.MP + "/seller/view/m2000000001", "deliveryMethod": "Ophalen of Verzenden",
+                "attributes": [{"key": "condition", "label": "Conditie", "type": "SINGLE_SELECT", "values": [condition]},
+                               {"key": "color", "label": "Kleur", "type": "SINGLE_SELECT", "values": ["Zwart"]}] + list(extra)}
+        body.update(more)
+        return p.upsert_ad(body)["id"]
+
+    def attrs(self, ad):
+        return {a["key"]: a["values"] for a in ad.get("attributes") or []}
+
+    def test_vinted_naar_marktplaats(self):
+        ad, existed = p.copy_ad(self.on_vinted(), "marktplaats")
+        self.assertFalse(existed)
+        self.assertEqual((ad["site"], ad["title"], ad["price"], ad["priceType"], ad["buyNow"], ad["deliveryMethod"], ad["mpUrl"], ad["mpItemId"]),
+                         ("marktplaats", "Horlogebandje blauw nylon | S", "25,00", "FIXED", True, "Ophalen of Verzenden", "", ""))
+        self.assertEqual(len(ad["photos"]), 2)
+        self.assertTrue(all(os.path.exists(os.path.join(p.PHOTOS, ad["id"], f)) for f in ad["photos"]))
+        # Marktplaats stelt zelf een categorie voor bij de titel; die moet je eerst bevestigen.
+        self.assertEqual((ad["categoryIds"], ad["bucketId"], ad["category"], ad["categoryGuess"]),
+                         ([1826, 3041], "199", "Sieraden, Tassen en Uiterlijk > Smartwatches", True))
+        self.assertEqual(self.attrs(ad), {"condition": ["Nieuw"], "color": ["Blauw"], "brand": ["Apple"]})
+        self.assertEqual(p.missing_for(ad), ["categorie controleren (voorstel: Sieraden, Tassen en Uiterlijk > Smartwatches)"])
+        self.assertEqual(ad["history"][0]["text"], "Gekopieerd van Vinted")
+        self.assertEqual(p.load_category_map(), {})
+        # Opslaan in het formulier bevestigt de categorie; daarna is het concept klaar om te plaatsen en is de keuze onthouden.
+        p.upsert_ad({"id": ad["id"], "title": ad["title"], "categoryGuess": False})
+        self.assertEqual(p.missing_for(p.get_ad(ad["id"])), [])
+        self.assertEqual(p.load_category_map()["vinted:3032>marktplaats"]["categoryIds"], [1826, 3041])
+
+    def test_onthouden_categorie_hoeft_niet_opnieuw_bevestigd(self):
+        first, _ = p.copy_ad(self.on_vinted(), "marktplaats")
+        p.upsert_ad({"id": first["id"], "title": first["title"], "categoryIds": [1826, 3045], "bucketId": "199", "category": "Sieraden > Sporthorloges", "categoryGuess": False})
+        self.mp.suggestions = []
+        ad, _ = p.copy_ad(self.on_vinted("Horlogebandje roze | Sealed!", state=6, mpUrl=p.VINTED + "/items/8000000002"), "marktplaats")
+        self.assertEqual((ad["categoryIds"], ad["category"], ad["categoryGuess"]), ([1826, 3045], "Sieraden > Sporthorloges", False))
+        self.assertEqual(self.attrs(ad)["condition"], ["Nieuw"])
+        self.assertEqual(p.missing_for(ad), [])
+
+    def test_marktplaats_naar_vinted(self):
+        ad, _ = p.copy_ad(self.on_marktplaats(), "vinted")
+        v = ad["vinted"]
+        self.assertEqual((ad["site"], ad["price"], ad["priceType"], v["packageSizeId"], v["colorIds"], v.get("catalogPath")), ("vinted", "55,00", "FIXED", 1, [1], None))
+        self.assertEqual(p.missing_for(ad), ["categorie", "foto"])  # Vinted stelt geen categorie voor: die kies je zelf
+        # Het formulier haalt bij de gekozen categorie de velden op en vult in wat uit de bron volgt.
+        fields = p.form_lookup("/api/vinted/attributes", {"catalog": "3031", "ad": ad["id"]})
+        self.assertEqual((fields["brand"], fields["color"], [c["id"] for c in fields["colors"]]), (True, True, [1, 9]))
+        self.assertEqual([(a["key"], a["required"], a["type"], a["limit"]) for a in fields["attributes"]],
+                         [("condition", True, "SINGLE_SELECT", 1), ("material", False, "MULTI_SELECT", 3)])
+        self.assertEqual(fields["prefill"], {"attributes": [{"code": "condition", "ids": [2]}], "required": [{"code": "condition", "label": "staat"}], "colorIds": [1]})
+        self.assertEqual(fields["brandSuggest"][0], {"id": 900002, "title": "Polar"})  # eerste woord van de titel; het precies passende merk bovenaan
+        v.update(fields["prefill"], catalogPath=[2994, 3004, 3031])
+        p.upsert_ad({"id": ad["id"], "title": ad["title"], "category": "Electronics > Wearables > Fitness trackers", "vinted": v,
+                     "photos": [{"name": "een.jpg", "data": "data:image/jpeg;base64,AAAA"}]})
+        self.assertEqual(p.missing_for(p.get_ad(ad["id"])), [])
+        self.assertEqual(p.load_category_map()["marktplaats:3042>vinted"]["catalogPath"], [2994, 3004, 3031])
+        # Volgende kopie uit dezelfde categorie: categorie, staat, merk en kleur staan er meteen in.
+        again, _ = p.copy_ad(self.on_marktplaats("Fitbit Charge 6", "Gebruikt", mpUrl=p.MP + "/seller/view/m2000000002",
+                                                 extra=[{"key": "brand", "label": "Merk", "type": "TEXT", "values": ["Apple"]}]), "vinted")
+        self.assertEqual((again["vinted"]["catalogPath"], again["vinted"]["attributes"], again["vinted"]["brandId"], again["category"]),
+                         ([2994, 3004, 3031], [{"code": "condition", "ids": [3]}], 54661, "Electronics > Wearables > Fitness trackers"))
+
+    def test_nieuw_in_verpakking_wordt_nieuw_met_kaartje(self):
+        pick = lambda text, cat=3032, hints=None: p.vinted_prefill(self.vinted, cat, hints or {"condition": "new"}, text)["attributes"]
+        self.assertEqual(pick("Apple Watch Band | Sealed!"), [{"code": "condition", "ids": [6]}])
+        self.assertEqual(pick("Apple Watch Band, een keer gepast"), [{"code": "condition", "ids": [1]}])
+        self.assertEqual(pick("Slot", hints={"condition": "defect"}), [{"code": "condition", "ids": [7]}])
+        self.assertEqual(pick("Jurk", 178, {"condition": "defect"}), [{"code": "condition", "ids": [4]}])  # kleding kent 'niet volledig werkend' niet
+        self.assertEqual(pick("Jurk", 178, {"condition": "worn", "size": "m"}), [{"code": "condition", "ids": [4]}, {"code": "size", "ids": [1739]}])
+
+    def test_maat_gaat_mee_in_beide_richtingen(self):
+        dress = self.on_vinted("Zomerjurk", state=3, catalog=(1904, 4, 178), extra=[{"code": "size", "ids": [1739]}], mpUrl=p.VINTED + "/items/1")
+        ad, _ = p.copy_ad(dress, "marktplaats")
+        self.assertEqual(ad["hints"]["size"], "M")
+        self.assertEqual(self.attrs(ad)["size"], ["M"])
+        self.assertEqual(self.attrs(ad)["condition"], ["Gebruikt"])
+        back = self.on_marktplaats("Winterjurk", "Gebruikt", extra=[{"key": "size", "label": "Maat", "type": "SINGLE_SELECT", "values": ["S"]}], mpUrl=p.MP + "/seller/view/m1")
+        hints = p.ad_hints(p.get_ad(back))
+        self.assertEqual((hints["condition"], hints["size"], hints["colors"]), ("used", "S", ["zwart"]))
+        self.assertIn({"code": "size", "ids": [1738]}, p.vinted_prefill(self.vinted, 178, hints)["attributes"])
+
+    def test_naar_tweakers_en_terug(self):
+        ad, _ = p.copy_ad(self.on_marktplaats(condition="Gebruikt"), "tweakers")
+        self.assertEqual((ad["site"], ad["priceType"], ad["price"], ad["tweakers"]["state"]), ("tweakers", "vraagprijs", "55,00", "gebruikssporen"))
+        self.assertEqual(p.missing_for(ad), ["categorie of product"])
+        bid, _ = p.copy_ad(self.on_marktplaats("Fiets", priceType="FAST_BID", mpUrl=p.MP + "/seller/view/m2"), "tweakers")
+        self.assertEqual(bid["priceType"], "notk")
+        lock, _ = p.copy_ad(self.on_vinted("Slim deurslot met vingerafdruk", state=7, mpUrl=p.VINTED + "/items/2"), "tweakers")
+        self.assertEqual((lock["tweakers"]["state"], lock["priceType"]), ("defect", "vraagprijs"))
+        # Tweakers -> Marktplaats en Vinted: staat en prijstype worden vertaald.
+        tw = p.upsert_ad({"site": "tweakers", "title": "Sonos One", "description": "Werkt prima", "price": "", "priceType": "gratis",
+                          "mpUrl": p.TWEAKERS + "/aanbod/4000001/sonos-one.html", "tweakers": {"categoryId": 930, "categoryTitle": "Speakers", "state": "goede staat"}})["id"]
+        mp, _ = p.copy_ad(tw, "marktplaats")
+        self.assertEqual((mp["priceType"], self.attrs(mp)["condition"], mp["hints"]["categoryKey"]), ("FREE", ["Zo goed als nieuw"], "930"))
+        vi, _ = p.copy_ad(tw, "vinted")
+        self.assertEqual((vi["priceType"], vi["price"]), ("FIXED", ""))
+        self.assertIn("prijs", p.missing_for(vi))
+        # De gekozen categorie op Tweakers wordt onthouden voor de volgende kopie uit dezelfde Marktplaats-categorie.
+        p.upsert_ad({"id": ad["id"], "title": ad["title"], "tweakers": dict(ad["tweakers"], categoryId=931, categoryTitle="Sporthorloges")})
+        nxt, _ = p.copy_ad(self.on_marktplaats("Garmin Vivosmart", mpUrl=p.MP + "/seller/view/m3"), "tweakers")
+        self.assertEqual((nxt["tweakers"]["categoryId"], nxt["tweakers"]["state"], p.missing_for(nxt)), (931, "goede staat", []))
+
+    def test_titel_wordt_ingekort_op_een_woordgrens(self):
+        long = "Apple Watch Ultra 2 Titanium 49mm met Ocean Band en originele doos, bon en oplader erbij"
+        tw = p.upsert_ad({"site": "tweakers", "title": long, "description": "x", "price": "500,00", "priceType": "vraagprijs", "tweakers": {"state": "nieuw"}})["id"]
+        ad, _ = p.copy_ad(tw, "marktplaats")
+        self.assertLessEqual(len(ad["title"]), 60)
+        self.assertEqual(ad["title"], "Apple Watch Ultra 2 Titanium 49mm met Ocean Band en")
+        self.assertIn("titel ingekort tot 60 tekens", ad["history"][0]["text"])
+        self.assertEqual(p.copy_ad(tw, "vinted")[0]["title"], long)
+        self.assertEqual(p.clip_title("x" * 80, 60), "x" * 60)
+
+    def test_geen_tweede_kopie_van_dezelfde_advertentie(self):
+        src = self.on_vinted()
+        first, existed = p.copy_ad(src, "marktplaats")
+        again, existed_again = p.copy_ad(src, "marktplaats")
+        self.assertEqual((existed, existed_again, again["id"]), (False, True, first["id"]))
+        self.assertEqual(len(p.load_ads()), 2)
+        with self.assertRaises(RuntimeError):
+            p.copy_ad(src, "vinted")
+        with self.assertRaises(RuntimeError):
+            p.copy_ad(src, "ebay")
+
+    def test_browser_bezet_dan_vult_het_formulier_later_aan(self):
+        p.JOB["state"] = "running"
+        ad, _ = p.copy_ad(self.on_vinted(), "marktplaats")
+        self.assertEqual((ad["categoryIds"], ad["attributes"], self.mp.calls), ([], [], []))
+        self.assertEqual(p.missing_for(ad), ["categorie"])
+        with self.assertRaises(RuntimeError):
+            p.form_lookup("/api/marktplaats/search", {"q": "smartwatch"})
+        p.JOB["state"] = "done"
+        self.assertEqual([r["l2"] for r in p.form_lookup("/api/marktplaats/search", {"q": "smartwatch"})["results"]], [3041, 3042])
+        found = p.form_lookup("/api/marktplaats/attributes", {"l1": "1826", "l2": "3041", "bucket": "199", "ad": ad["id"]})
+        self.assertEqual({a["key"]: a["values"] for a in found["prefill"]}, {"condition": ["Nieuw"], "color": ["Blauw"], "brand": ["Apple"]})
+
+    def test_kenmerken_van_marktplaats_uit_het_formulier(self):
+        defs = p.mp_attribute_defs(self.mp, "1826", "3041", "199")
+        self.assertEqual([(d["key"], d["type"], d["required"]) for d in defs],
+                         [("size", "SINGLE_SELECT", True), ("condition", "SINGLE_SELECT", False), ("color", "SINGLE_SELECT", False),
+                          ("measures", "MULTI_SELECT", False), ("brand", "TEXT", False), ("length", "NUMERIC", False)])
+        self.assertEqual(defs[1]["options"][1], {"value": "Zo goed als nieuw", "label": "Zo goed als nieuw"})
+        self.assertEqual((defs[4]["max"], defs[5]["unit"]), (64, "cm"))
+        p.mp_attribute_defs(self.mp, 1826, 3041, "199")
+        self.assertEqual(self.mp.calls, ["formulier"])  # tweede keer uit het geheugen
+        self.mp.logged_in = False
+        with self.assertRaises(RuntimeError):
+            p.mp_attribute_defs(self.mp, 1826, 9999, "")
+        with self.assertRaises(RuntimeError):
+            p.mp_categories(self.mp, "fiets")
+        with self.assertRaises(RuntimeError):
+            p.mp_attribute_defs(self.mp, "x", 3041, "")
+
+    def test_velden_van_vinted_en_verlopen_sessie(self):
+        self.vinted.expired = True  # de pagina staat al een tijd open: eerst opnieuw laden, dan lukt het
+        defs = p.vinted_attribute_defs(self.vinted, "178")
+        self.assertEqual((self.vinted.loads, self.vinted.calls), (1, ["velden", "velden"]))
+        size = next(d for d in defs["attributes"] if d["key"] == "size")
+        self.assertEqual((size["required"], size["options"]), (True, [{"value": 1738, "label": "S", "group": "S/M/L"}, {"value": 1739, "label": "M", "group": "S/M/L"},
+                                                                      {"value": 1943, "label": "EU 36", "group": "EU"}]))
+        self.assertEqual((defs["brand"], defs["color"]), (True, True))
+        self.assertEqual(p.vinted_size_label(self.vinted, {"vinted": {"catalogPath": [1904, 4, 178], "attributes": [{"code": "size", "ids": [1943]}]}}), "EU 36")
+
+    def test_vinted_categorie_zoeken_en_voorstellen(self):
+        found = p.form_lookup("/api/vinted/search", {"kind": "category", "q": "smartwatch"})["results"]
+        self.assertEqual(found, [{"id": 3035, "ids": [2994, 3004, 3035], "title": "Smartwatches", "path": "Electronics > Wearables"}])
+        self.assertEqual([c["id"] for c in p.vinted_categories(self.vinted, "wearables bands")], [3032])
+        self.assertEqual(p.vinted_suggest(self.vinted, "Polar Ignite 2 in nette staat Activity trackers")[0]["title"], "Fitness trackers")
+        self.assertEqual(p.vinted_suggest(self.vinted, "Lego Star Wars"), [])
+        self.assertEqual(p.form_lookup("/api/vinted/search", {"kind": "brand", "catalog": "3032", "q": "apple"})["results"][1]["title"], "Apple")
+        self.assertEqual(self.vinted.calls.count("/api/v2/item_upload/catalogs"), 1)  # de categorieboom wordt één keer opgehaald
+
+    def test_wat_er_al_stond_heeft_niets_meer_nodig(self):
+        self.assertEqual(p.missing_for(p.get_ad(self.on_vinted())), [])
+        self.assertEqual(p.missing_for(p.get_ad(self.on_marktplaats(categoryIds=[]))), [])
+        new = p.upsert_ad({"title": "Bank", "priceType": "FIXED", "price": ""})
+        self.assertEqual(p.missing_for(new), ["categorie", "prijs"])
+        self.assertEqual(p.missing_for(p.upsert_ad({"id": new["id"], "title": "Bank", "priceType": "FAST_BID", "categoryIds": [1, 2]})), [])
+
+    def test_wat_marktplaats_zelf_invult_wordt_teruggedraaid(self):
+        field = lambda fid, kind, key, value, label, mandatory=False: {"id": fid, "kind": kind, "key": key, "value": value, "text": value, "label": label, "mandatory": mandatory}
+        done = []
+
+        class Form:  # het plaatsformulier nadat Marktplaats op basis van de titel zelf kenmerken heeft ingevuld
+            def try_eval(self, js, default=None):
+                if js == p.MP_ATTR_STATE_JS:
+                    return [field("singleSelectAttribute[condition]", "singleSelect", "condition", "Zo goed als nieuw", "Conditie"),
+                            field("singleSelectAttribute[operatingSystem]", "singleSelect", "operatingSystem", "iOS", "Besturingssysteem"),
+                            field("multiSelectAttribute[measures]-GPS", "multiSelect", "measures", "GPS", "Metingen"),
+                            field("textAttribute[model]", "text", "model", "Ultra", "Model"),
+                            field("singleSelectAttribute[size]", "singleSelect", "size", "M", "Maat", True),
+                            field("singleSelectAttribute[color]", "singleSelect", "color", "Blauw", "Kleur")]
+                if js.startswith("(e=>!!e&&(e.type==="):  # staat er daarna nog iets? Een keuzelijst kan niet terug naar leeg.
+                    return "singleSelect" in js
+                done.append(js)
+                return True
+
+            def cmd(self, method, params=None):
+                done.append(params["type"] + ":" + params["key"])
+
+        p.mp_sync_attributes(Form(), {"attributes": [{"key": "condition", "values": ["Nieuw"]}, {"key": "color", "values": ["Blauw"]}]})
+        msgs = " | ".join("%s:%s" % (s["kind"], s["msg"]) for s in p.JOB["steps"])
+        self.assertIn('__pf.setSelect("singleSelectAttribute[condition]","Nieuw")', done)             # overschreven waarde hersteld
+        self.assertIn('__pf.setSelect("singleSelectAttribute[operatingSystem]",\'\')', done)          # geprobeerd leeg te maken
+        self.assertTrue(any("multiSelectAttribute[measures]-GPS" in d and "e.click()" in d for d in done))
+        self.assertEqual([d for d in done if d.startswith("key")], ["keyDown:Backspace", "keyUp:Backspace"])
+        self.assertFalse(any("[size]" in d or "[color]" in d for d in done))                          # verplicht veld en eigen waarde blijven staan
+        self.assertIn("Metingen: GPS' ingevuld; dat stond niet in je advertentie en is weer weggehaald", msgs)
+        self.assertIn("Besturingssysteem: iOS' ingevuld op basis van de titel", msgs)
+        self.assertIn("warn:Marktplaats heeft zelf 'Maat: M' ingevuld (verplicht veld)", msgs)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
