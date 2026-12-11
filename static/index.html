@@ -43,6 +43,7 @@ dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);co
 dialog::backdrop{background:rgba(0,0,0,.45)}
 form{padding:20px;display:grid;gap:12px}
 #auth{width:min(400px,calc(100vw - 32px))}
+#askMsg{max-height:62vh;overflow:auto}
 #ask{width:min(460px,calc(100vw - 32px))}
 form h2{margin:0;font-size:17px}
 label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
@@ -84,7 +85,10 @@ textarea{min-height:160px;resize:vertical}
   <div id="ads"></div>
   <div class="tools" style="margin-top:20px">
     <label style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" id="autoPlace" style="width:auto">
-      Automatisch plaatsen: het portaal klikt zelf op de plaatsknop (Marktplaats en Vinted). Zet dit uit als je elke advertentie eerst zelf wilt controleren.</label>
+      Automatisch plaatsen: na een klik op Herplaatsen doet het portaal alles zelf (5 seconden bedenktijd, daarna verwijderen en opnieuw plaatsen). Zet dit uit als je de nieuwe advertentie eerst zelf wilt controleren en plaatsen.</label>
+  </div>
+  <div class="tools" style="margin-top:12px">
+    <button id="btnLog">Logboek</button><span id="ver"></span>
   </div>
   <div class="tools" style="margin-top:12px" data-site="marktplaats">
     <span>Hulpmiddelen:</span>
@@ -147,10 +151,11 @@ function ask(msg,opt={}){
     const d=$('#ask'), inp=$('#askInput');
     $('#askMsg').textContent=msg; inp.hidden=!opt.input; inp.value=''; inp.placeholder=opt.placeholder||'';
     $('#askYes').textContent=opt.ok||'OK'; $('#askNo').hidden=!!opt.noCancel;
+    d.style.width=opt.wide?'min(860px,calc(100vw - 32px))':''; $('#askMsg').style.fontSize=opt.wide?'13px':'';
     const done=v=>{ $('#askFrm').onsubmit=null; $('#askNo').onclick=null; d.oncancel=null; d.close(); res(v); };
     $('#askFrm').onsubmit=e=>{ e.preventDefault(); done(opt.input?inp.value.trim():true); };
     $('#askNo').onclick=()=>done(opt.input?'':false); d.oncancel=e=>{ e.preventDefault(); done(opt.input?'':false); };
-    d.showModal(); if(opt.input) inp.focus();
+    d.showModal(); if(opt.input) inp.focus(); if(opt.wide) $('#askMsg').scrollTop=$('#askMsg').scrollHeight;
   });
 }
 let state={ads:[],job:{state:'idle',steps:[]},chrome:false}, editing=null, photos=[];
@@ -170,6 +175,7 @@ function render(){
   $('#dot').className='dot'+(state.chrome?' on':'');
   if(state.vncPort){ const a=$('#btnVnc'); a.hidden=false; a.href=`http://${location.hostname}:${state.vncPort}/vnc.html?autoconnect=1&resize=scale`+(state.vncPassword?`#password=${encodeURIComponent(state.vncPassword)}`:''); }
   $('#btnLogout').hidden=!state.auth;
+  $('#ver').textContent=state.version?'versie '+state.version:'';
   if(state.settings) $('#autoPlace').checked=!!state.settings.autoPlace;
   $('#chromeTxt').textContent=state.chrome?'Browser gekoppeld':'Browser niet gestart';
   applySite(document.querySelector('header'),site); applySite(document.querySelector('main'),site);
@@ -253,6 +259,15 @@ $('#btnChrome').onclick=()=>api(site==='vinted'?'/api/vinted/open':'/api/chrome/
 $('#btnVintedImport').onclick=async()=>{ if(await ask('Alle actieve artikelen van je Vinted-account ophalen en in het portaal bewaren?',{ok:'Importeren'})) api('/api/vinted/import-all'); };
 $('#tabs').addEventListener('click',e=>{ const t=e.target.closest('button'); if(!t) return; site=t.dataset.tab; try{ localStorage.setItem('portaal-tab',site); }catch(e){} render(); });
 $('#btnDiag').onclick=()=>api('/api/diagnose');
+$('#btnLog').onclick=async()=>{
+  const r=await fetch('/api/log'); if(r.status===401){ showAuth(); return; }
+  const lines=[]; let prev=null;
+  for(const l of ((await r.json()).log||[])){
+    if(l.job!==prev){ lines.push((lines.length?'\n':'')+'— '+l.job+' —'); prev=l.job; }
+    lines.push(l.at.replace('T',' ')+'  '+({action:'[actie nodig] ',warn:'[let op] ',error:'[fout] ',ok:'[gelukt] '}[l.kind]||'')+l.msg);
+  }
+  ask(lines.length?lines.join('\n'):'Het logboek is nog leeg.',{noCancel:true,ok:'Sluiten',wide:true});
+};
 $('#btnImport').onclick=async()=>{ const url=await ask('Plak de link van je advertentie op Marktplaats:',{input:true,placeholder:'https://www.marktplaats.nl/...',ok:'Importeren'}); if(url) api('/api/import',{url}); };
 $('#btnImportAll').onclick=async()=>{ if(await ask('Alle advertenties van je account ophalen en in het portaal bewaren?',{ok:'Importeren'})) api('/api/import-all'); };
 $('#job').addEventListener('click',e=>{ const j=e.target.dataset.j; if(j) api('/api/job/'+j); });
@@ -260,10 +275,8 @@ $('#ads').addEventListener('click',async e=>{
   const {a,id}=e.target.dataset; if(!a) return; const ad=state.ads.find(x=>x.id===id);
   if(a==='edit') openForm(ad);
   if(a==='del'&&await ask(`"${ad.title}" uit het portaal wissen? De advertentie op ${siteName(siteOf(ad))} blijft staan.`,{ok:'Wissen'})) api(`/api/ads/${id}/delete`);
-  if(a==='repost'){
-    const live=ad.mpItemId||ad.mpUrl;
-    if(!live||await ask(`"${ad.title}" herplaatsen?\n\nDe huidige advertentie op ${siteName(siteOf(ad))} wordt verwijderd (bekeken-teller, favorieten en berichten gaan verloren) en opnieuw klaargezet. ${state.settings&&state.settings.autoPlace?'Automatisch plaatsen staat aan: de advertentie wordt zonder controle vooraf geplaatst.':'Je controleert en plaatst de advertentie zelf in de browser.'}`,{ok:'Herplaatsen'})) api(`/api/ads/${id}/repost`);
-  }
+  // Eén klik is genoeg: het portaal telt eerst 5 seconden af (Annuleren kan), daarna gaat alles vanzelf.
+  if(a==='repost') api(`/api/ads/${id}/repost`);
 });
 </script>
 </body>

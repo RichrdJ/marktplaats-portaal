@@ -1,7 +1,7 @@
 # Advertentieportaal (Marktplaats en Vinted)
 
 Lokaal portaal om je eigen Marktplaats-advertenties en Vinted-artikelen te bewaren, te bewerken en met één knop
-halfautomatisch te herplaatsen (oude advertentie verwijderen, nieuwe klaarzetten).
+te herplaatsen (oude advertentie verwijderen, nieuwe plaatsen) zonder dat je verder iets hoeft te doen.
 
 - Bewaart titel, beschrijving, prijs, categorie, kenmerken en foto's lokaal in `data/`.
 - Importeert bestaande advertenties van je account.
@@ -13,8 +13,26 @@ halfautomatisch te herplaatsen (oude advertentie verwijderen, nieuwe klaarzetten
   *Plaats je advertentie*, zodat je de browser alleen nog nodig hebt om in te loggen of als
   Marktplaats om een extra controle vraagt. Vooraf controleert het portaal of titel, beschrijving en
   aantal foto's in het formulier kloppen; zo niet, dan plaatst het niet automatisch.
+- **Geen bevestigingsvenster**: na de klik op *Herplaatsen* telt het portaal 5 seconden af (in die tijd
+  kun je nog op *Annuleren* klikken) en doet daarna alles zelf.
+- **Geen dubbele advertenties**: het portaal leest de lijst van je account uit. Het plaatst pas als de
+  oude advertentie daar echt uit verdwenen is en meldt *Geplaatst* pas als de nieuwe erin staat. Is een
+  advertentie ergens anders al opnieuw geplaatst (ander nummer, zelfde titel), dan wordt die vervangen.
+- **Logboek** (knop onderaan): alle stappen van eerdere taken, ook na een herstart. Daarnaast staat het
+  versienummer van het portaal.
 - Je logt zelf in bij Marktplaats; het portaal vult geen wachtwoorden in en slaat ze niet op.
 - Er is geen omzeiling van botdetectie: bij een captcha of extra controle los je die zelf op.
+
+Het portaal wacht alleen nog op jou als het niet anders kan:
+
+- je bent uitgelogd bij Marktplaats of Vinted (inloggen doe je zelf);
+- de site vraagt om een captcha of een andere controle;
+- Marktplaats meldt bij het verwijderen dat er via Marktplaats voor de advertentie is betaald, of dat er een
+  betaald abonnement op loopt: die keuze maakt het portaal niet voor je;
+- de site weigert het formulier (het portaal toont dan de melding van de site).
+
+In die gevallen staat er in het portaal **Wacht op jou** met wat er nodig is. Lukt het verwijderen niet,
+dan stopt de taak zonder iets te plaatsen.
 
 > **Let op:** Marktplaats kan accounts blokkeren voor het herhaaldelijk verwijderen en opnieuw
 > plaatsen van advertenties. Gebruik dit met mate en op eigen risico.
@@ -38,6 +56,9 @@ via een webpagina (noVNC); je eigen browser wordt niet aangestuurd.
 ```bash
 docker stack deploy -c docker-stack.yml marktplaats
 ```
+
+Bijwerken naar een nieuwe versie: voer hetzelfde commando nog een keer uit (het haalt dan het nieuwste
+image op). Welke versie draait, zie je onderaan in het portaal.
 
 - Portaal: `http://<server>:4848`
 - Browser in de container: via de knop **Browser bekijken** in het portaal (poort 4849)
@@ -68,7 +89,7 @@ docker compose up -d --build
 Met Compose staan de poorten alleen open op de machine zelf (`127.0.0.1`). Ook hier kies je bij
 het eerste bezoek een wachtwoord in het portaal.
 
-Eerste keer (beide varianten): klik in het portaal op **Chrome openen / inloggen**, open
+Eerste keer (beide varianten): klik in het portaal op **Browser openen / inloggen**, open
 **Browser bekijken** en log daar in bij Marktplaats. De login blijft bewaard in het datavolume.
 
 ## Variant 2: direct op macOS (Google Chrome)
@@ -97,5 +118,14 @@ Het portaal opent een apart Chrome-venster met een eigen profiel (`data/chrome-p
 ## Als Marktplaats de pagina's wijzigt
 
 Het portaal zoekt velden op naam en id. Werkt een stap niet meer, dan meldt het portaal dat in de
-voortgangsbalk en wacht het tot je die stap zelf doet. Met **Diagnose van huidige Chrome-pagina
+voortgangsbalk en wacht het tot je die stap zelf doet. Met **Diagnose van huidige browserpagina
 opslaan** wordt de paginastructuur in `data/diagnose.json` gezet om de koppeling bij te werken.
+
+## Testen
+
+```bash
+python3 tests/test_herplaatsen.py
+```
+
+Dit speelt het herplaatsen na met een nep-browser (geen echte site, geen account nodig) en controleert
+onder meer dat er niets wordt geplaatst als het verwijderen mislukt.

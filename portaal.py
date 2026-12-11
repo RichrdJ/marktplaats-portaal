@@ -35,6 +35,8 @@ ITEM_RE = re.compile(r"\b([am]\d{8,})\b")
 
 os.makedirs(PHOTOS, exist_ok=True)
 lock = threading.RLock()
+VERSION = "1.6.0"
+LOG_FILE = os.path.join(DATA, "log.jsonl")
 
 
 # ---------------------------------------------------------------- opslag
@@ -326,10 +328,12 @@ class Page:
         while True:
             msg = json.loads(self.ws.recv())
             if msg.get("method") == "Page.javascriptDialogOpening":
-                # Alleen de 'pagina verlaten?'-vraag van een half ingevuld formulier automatisch bevestigen.
-                if msg.get("params", {}).get("type") == "beforeunload":
-                    self.n += 1
-                    self.ws.send(json.dumps({"id": self.n, "method": "Page.handleJavaScriptDialog", "params": {"accept": True}}))
+                # 'Pagina verlaten?' van een half ingevuld formulier bevestigen en een losse melding wegklikken;
+                # elke andere vraag van de pagina wordt geannuleerd, zodat het portaal nooit ongevraagd ergens 'ja' op zegt.
+                kind = msg.get("params", {}).get("type")
+                self.n += 1
+                self.ws.send(json.dumps({"id": self.n, "method": "Page.handleJavaScriptDialog",
+                                         "params": {"accept": kind in ("beforeunload", "alert")}}))
                 continue
             if msg.get("id") == want:
                 if "error" in msg:
@@ -376,12 +380,6 @@ class Page:
                 self.cmd("Input.insertText", {"text": line})
         time.sleep(0.3)
         return True
-
-    def type_keys(self, text):
-        """Typt teken voor teken (voor velden met automatische suggesties)."""
-        for ch in text:
-            self.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "text": ch, "key": ch})
-            self.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": ch})
 
     def set_files(self, paths, selector="input[type=file]"):
         doc = self.cmd("DOM.getDocument", {"depth": 0})
@@ -468,6 +466,67 @@ class Stop(Exception):
 
 def log(msg, kind="info"):
     JOB["steps"].append({"at": time.strftime("%H:%M:%S"), "msg": msg, "kind": kind})
+    try:  # ook op schijf, zodat het logboek een herstart overleeft
+        with lock, open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": now(), "job": JOB["title"], "kind": kind, "msg": msg}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def read_log(limit=300):
+    try:
+        with open(LOG_FILE, encoding="utf-8") as f:
+            lines = f.readlines()[-limit:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def trim_log(keep=3000):
+    try:
+        if os.path.getsize(LOG_FILE) < 1024 * 1024:
+            return
+        with lock:
+            with open(LOG_FILE, encoding="utf-8") as f:
+                lines = f.readlines()[-keep:]
+            with open(LOG_FILE, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+    except OSError:
+        pass
+
+
+def checkpoint():
+    """Stopt de taak als er op Annuleren is geklikt."""
+    if JOB["cancel"]:
+        raise Stop()
+
+
+def countdown(seconds=5):
+    """Korte bedenktijd in plaats van een bevestigingsvenster: herplaatsen vraagt verder geen handeling."""
+    log("Start over %d seconden. Klik op Annuleren als dit een vergissing was." % seconds)
+    wait_for(lambda: False, seconds)
+
+
+def every(seconds, fn):
+    """Controle die hooguit eens per 'seconds' echt wordt uitgevoerd (tussendoor: False)."""
+    last = [0.0]
+
+    def check():
+        if time.time() - last[0] < seconds:
+            return False
+        last[0] = time.time()
+        return fn()
+    return check
+
+
+def norm_title(text):
+    return re.sub(r"\s+", " ", text or "").strip().casefold()
 
 
 def wait_for(check, timeout, can_skip=False):
@@ -499,6 +558,7 @@ def start_job(title, fn, *args, host="marktplaats.nl"):
         if JOB["state"] in ("running", "waiting"):
             raise RuntimeError("Er loopt al een taak. Wacht tot die klaar is of annuleer hem.")
         JOB.update(id=JOB["id"] + 1, state="running", title=title, steps=[], skip=False, cancel=False, canSkip=False)
+    trim_log()
 
     def run():
         page = None
@@ -522,7 +582,7 @@ def start_job(title, fn, *args, host="marktplaats.nl"):
 def ensure_login(page):
     page.goto(SELL_PAGE)
     if "/identity/" in page.url() or "login" in page.url():
-        log("Je bent niet ingelogd. Log zelf in in het Chrome-venster van het portaal; daarna gaat het vanzelf verder.", "action")
+        log("Je bent niet ingelogd bij Marktplaats. Log zelf in in de browser van het portaal; daarna gaat het vanzelf verder.", "action")
         JOB["state"] = "waiting"
         ok = wait_for(lambda: "/identity/" not in page.url() and "login" not in page.url(), 600)
         JOB["state"] = "running"
@@ -532,43 +592,135 @@ def ensure_login(page):
         page.goto(SELL_PAGE)
 
 
+FORM_ERRORS_JS = r"""(function(){const vis=e=>{const r=e.getBoundingClientRect();return r.width>1&&r.height>1;};const out=new Set();
+  document.querySelectorAll('[aria-invalid="true"]').forEach(e=>{const l=e.labels&&e.labels[0];out.add('veld '+(((l&&l.textContent)||e.name||e.id||'').trim()));});
+  document.querySelectorAll('[class*="error" i],[class*="invalid" i],[role=alert]').forEach(e=>{if(!vis(e)||e.children.length>2)return;
+    const t=(e.innerText||'').trim().replace(/\s+/g,' ');if(t&&t.length<160&&!/characters used/i.test(t))out.add(t);});
+  return [...out].slice(0,6);})()"""
+PICKER = "document.querySelector('#AutocmpleteDialog,.ReactModal__Content[role=dialog]')"
+
+
+ACCOUNT_ADS_JS = r"""(async function(){const out=[],seen=new Set();
+  for(let bn=1;bn<=20;bn++){
+    const q=new URLSearchParams({batchNumber:String(bn),batchSize:'50',query:'',categoryId:'',inExpirationWindow:''});
+    const r=await fetch('/my-account/sell/api/listings?'+q,{credentials:'same-origin',headers:{accept:'application/json'}});
+    if(!r.ok)return null;const j=await r.json();const ads=j.ads;if(!Array.isArray(ads))return null;
+    for(const a of ads){if(!seen.has(a.itemId)){seen.add(a.itemId);out.push([a.itemId,(a.title||'').trim()]);}}
+    if(!ads.length||out.length>=(j.totalNumberOfResults||0))break;}
+  return out;})()"""
+
+
+def account_ads(page, tries=3):
+    """Alle advertenties van het account als (nummer, titel), met dezelfde leesaanvraag die 'Mijn advertenties' zelf doet.
+    Werkt vanaf elke Marktplaats-pagina. Geeft None als het uitlezen niet lukt."""
+    for n in range(tries):
+        rows = page.try_eval(ACCOUNT_ADS_JS, None)
+        if rows is not None:
+            return [(r[0], r[1]) for r in rows]
+        if n + 1 < tries:
+            time.sleep(1.5)
+    return None
+
+
+def save_diagnose(page):
+    try:
+        info = page.eval(DIAGNOSE)
+        with open(os.path.join(DATA, "diagnose.json"), "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=2)
+        return info
+    except Exception:
+        return None
+
+
+# Venster 'Advertentie verwijderen' op Mijn advertenties. Gewoon geval: de knop 'Niet verkocht via Marktplaats';
+# één klik daarop verwijdert de advertentie direct. Twee gevallen laat het portaal bewust aan jou over:
+# 'sold' (er is via Marktplaats betaald: alleen 'Ja'/'Annuleren') en 'subscription' (betaald abonnement: 'Direct'/'Automatisch').
+DELETE_DIALOG_JS = r"""(function(click){
+  const bs=[...document.querySelectorAll('.ReactModal__Content button,[role=dialog] button')].filter(b=>b.offsetParent!==null);
+  const has=x=>bs.find(b=>(b.innerText||'').trim().toLowerCase()===x);
+  const ns=has('niet verkocht via marktplaats');
+  if(ns){if(click)ns.click();return 'reason';}
+  if(has('direct')&&has('automatisch'))return 'subscription';
+  if(has('ja')&&has('annuleren'))return 'sold';
+  return '';})(%s)"""
+SELECT_AND_DELETE_JS = r"""(function(id){
+  document.querySelectorAll('input[id^="select-ad-"]:checked').forEach(c=>{if(c.id!=='select-ad-'+id)c.click();});
+  const c=document.getElementById('select-ad-'+id); if(!c) return false;
+  c.scrollIntoView({block:'center'}); if(!c.checked) c.click();
+  return new Promise(res=>setTimeout(()=>{
+    const n=document.querySelectorAll('input[id^="select-ad-"]:checked').length;
+    const b=document.querySelector('[data-testid="delete-ads-button"]');
+    if(n!==1||!c.checked||!b||b.disabled) return res(false);
+    b.click(); res(true);},600));
+})(%s)"""
+
+
 def remove_old(page, item_id):
-    """Zet het verwijderen van de oude advertentie in gang op 'Mijn advertenties'."""
-    present = "document.documentElement.innerHTML.includes(%s)" % json.dumps(item_id)
-    if wait_for(lambda: page.eval(present), 10) is not True:
-        log("Oude advertentie %s staat niet (meer) bij je advertenties; verwijderen overgeslagen." % item_id)
-        return
-    clicked = page.try_eval(r"""
-    (function(id){
-      document.querySelectorAll('input[id^="select-ad-"]:checked').forEach(c=>{if(c.id!=='select-ad-'+id)c.click();});
-      const c=document.getElementById('select-ad-'+id); if(!c) return false;
-      c.scrollIntoView({block:'center'}); if(!c.checked) c.click();
-      return new Promise(res=>setTimeout(()=>{
-        const n=document.querySelectorAll('input[id^="select-ad-"]:checked').length;
-        const b=document.querySelector('[data-testid="delete-ads-button"]');
-        if(n!==1||!c.checked||!b||b.disabled) return res(false);
-        b.click(); res(true);},600));
-    })(%s)""" % json.dumps(item_id), False)
-    if clicked:
-        # In het venster 'Advertentie verwijderen' de reden 'Niet verkocht via Marktplaats' kiezen.
-        reason = r"""(function(){const m=document.querySelector('.ReactModal__Content,[role=dialog]');if(!m)return false;
-          const b=[...m.querySelectorAll('button')].find(x=>/^\s*niet verkocht via marktplaats\s*$/i.test(x.innerText||''));
-          if(!b)return false;b.click();return true;})()"""
-        if wait_for(lambda: page.eval(reason), 10) is True:
+    """Verwijdert de oude advertentie op 'Mijn advertenties'. Geeft True als die weg is, False als de gebruiker
+    het verwijderen overslaat; stopt de taak als het niet lukt."""
+    row = "!!document.getElementById(%s)" % json.dumps("ad-listing-row-" + item_id)
+
+    def is_gone():  # bevestigd weg: staat niet meer in de lijst van het account
+        ads = account_ads(page, tries=1)
+        return (item_id not in [i for i, _ in ads]) if ads is not None else not page.eval(row)
+
+    ask = ""
+    for attempt in (1, 2):
+        checkpoint()
+        kind = ""
+        if wait_for(lambda: page.eval(row), 10) is True and page.try_eval(SELECT_AND_DELETE_JS % json.dumps(item_id), False):
+            found = {}
+
+            def dialog():
+                found["kind"] = page.eval(DELETE_DIALOG_JS % "true")
+                return bool(found["kind"])
+
+            wait_for(dialog, 12)
+            kind = found.get("kind", "")
+        if kind == "reason":
             log("Verwijderen gestart met reden 'Niet verkocht via Marktplaats'.")
-        else:
-            log("Verwijderen gestart voor de oude advertentie. Kies in de browser zo nodig een reden en bevestig.", "action")
-    else:
-        log("Kon de verwijderknop niet vinden. Verwijder de oude advertentie zelf in Chrome, of klik hier op Overslaan.", "action")
+            found = {}
+            gone = every(2.5, is_gone)
+
+            def finished():
+                if gone():
+                    return True
+                found["kind"] = page.eval(DELETE_DIALOG_JS % "false")
+                return found["kind"] == "subscription"
+
+            wait_for(finished, 25)
+            if is_gone():
+                log("Oude advertentie is verwijderd.")
+                return True
+            if found.get("kind") == "subscription":
+                ask = ("Deze advertentie heeft een lopend betaald abonnement. Kies in de browser zelf 'Direct' (nu verwijderen) "
+                       "of 'Automatisch', of klik hier op Overslaan.")
+                break
+        elif kind == "sold":
+            ask = ("Marktplaats meldt dat er voor deze advertentie via Marktplaats is betaald. Bevestig het verwijderen zelf met 'Ja' "
+                   "in de browser als je hem toch opnieuw wilt plaatsen, of klik hier op Annuleren.")
+            break
+        elif kind == "subscription":
+            ask = "Deze advertentie heeft een lopend betaald abonnement. Kies in de browser zelf 'Direct' of 'Automatisch', of klik hier op Overslaan."
+            break
+        if attempt == 1:
+            log("Verwijderen is nog niet gelukt; tweede poging.", "warn")
+            page.goto(SELL_PAGE)
+            if is_gone():
+                log("Oude advertentie is verwijderd.")
+                return True
+    log(ask or "Het verwijderen is niet gelukt. Verwijder de oude advertentie zelf in de browser, of klik hier op Overslaan.", "action")
     JOB["state"] = "waiting"
-    res = wait_for(lambda: not page.eval(present), 300, can_skip=True)
+    res = wait_for(every(3, is_gone), 300, can_skip=True)
     JOB["state"] = "running"
     if res is True:
         log("Oude advertentie is verwijderd.")
-    elif res == "skip":
-        log("Verwijderen overgeslagen.", "warn")
+        return True
+    if res == "skip":
+        log("Verwijderen overgeslagen; de oude advertentie blijft staan.", "warn")
+        return False
     else:
-        log("Oude advertentie staat er nog; ga toch verder met plaatsen.", "warn")
+        raise RuntimeError("De oude advertentie kon niet worden verwijderd. Er is niets geplaatst, om een dubbele advertentie te voorkomen.")
 
 
 def fmt_price(price):
@@ -609,13 +761,39 @@ def open_form(page, ad):
                 log("Categorie gekozen: %s." % (ad.get("category") or ids[1]))
                 return True
     hint = (" (was: %s)" % ad["category"]) if ad.get("category") else ""
-    log("Kies in Chrome de categorie%s en klik op Verder. Het portaal vult daarna de rest in." % hint, "action")
+    log("Kies in de browser van het portaal de categorie%s en klik op Verder. Het portaal vult daarna de rest in." % hint, "action")
     JOB["state"] = "waiting"
     ok = wait_for(has_form, 600)
     JOB["state"] = "running"
     if not ok:
         raise RuntimeError("Formulier niet bereikt binnen 10 minuten.")
     return True
+
+
+def pick_in_dialog(page, field_id, value):
+    """Kenmerk met een keuzevenster (zoals Merk): venster openen, de waarde zoeken en aanklikken."""
+    field = "document.getElementById(%s)" % json.dumps(field_id)
+    if not page.try_eval("(e=>{const b=e&&e.closest('button[aria-haspopup]');if(!b)return false;"
+                         "b.scrollIntoView({block:'center'});b.click();return true})(%s)" % field, False):
+        return None  # gewoon tekstveld, geen keuzevenster
+    try:
+        search = "(d=>d&&d.querySelector('input[role=combobox],input[type=text]'))(%s)" % PICKER
+        if wait_for(lambda: page.eval("!!%s" % search), 6) is not True:
+            return False
+        page.eval("(i=>{i.focus();i.select();})(%s)" % search)
+        time.sleep(0.2)
+        page.cmd("Input.insertText", {"text": value})
+        pick = r"""(v=>{const d=%s;if(!d)return false;const t=b=>(b.innerText||'').trim();
+            const bs=[...d.querySelectorAll('button.hz-HubControl')];
+            const b=bs.find(b=>t(b)===v)||bs.find(b=>t(b)==='"'+v+'" gebruiken')||bs.find(b=>t(b).toLowerCase()===v.toLowerCase());
+            if(!b)return false;b.click();return true;})(%s)""" % (PICKER, json.dumps(value))
+        time.sleep(1.2)  # suggesties laten laden
+        if wait_for(lambda: page.eval(pick), 6) is not True:
+            return False
+        return wait_for(lambda: (page.eval("%s.value" % field) or "").strip().lower() == value.strip().lower(), 5) is True
+    finally:  # het venster mag nooit open blijven staan
+        page.try_eval("(d=>{const b=d&&d.querySelector('button[aria-label=\"Close\"],button[aria-label=\"Sluiten\"]');if(b)b.click();})(%s)" % PICKER)
+        time.sleep(0.4)
 
 
 def fill_form(page, ad):
@@ -652,8 +830,9 @@ def fill_form(page, ad):
         elif a.get("type") == "MULTI_SELECT":
             ok = all(page.try_eval("__pf.check(%s)" % json.dumps("multiSelectAttribute[%s]-%s" % (key, v)), False) for v in vals)
         elif a.get("type") == "TEXT":
-            if page.try_eval("__pf.focusId(%s)" % json.dumps("textAttribute[%s]" % key), False):
-                page.type_keys(vals[0])
+            ok = pick_in_dialog(page, "textAttribute[%s]" % key, vals[0])
+            if ok is None and page.try_eval("__pf.focusId(%s)" % json.dumps("textAttribute[%s]" % key), False):
+                page.cmd("Input.insertText", {"text": vals[0]})
                 time.sleep(0.4)
                 ok = bool(page.try_eval("document.getElementById(%s).value" % json.dumps("textAttribute[%s]" % key), ""))
         if not ok:
@@ -719,73 +898,111 @@ def job_repost(page, ad_id):
     if not ad:
         raise RuntimeError("Advertentie niet gevonden.")
     log("Start met '%s'." % ad["title"])
-    ensure_login(page)
-    old_id = ad.get("mpItemId")
+    old_id = ad.get("mpItemId") or ""
     if old_id:
-        remove_old(page, old_id)
-
+        countdown()
+    ensure_login(page)
+    ads = account_ads(page)
+    if ads is None:
+        raise RuntimeError("Kon je advertenties op Marktplaats niet uitlezen. Er is niets gewijzigd; probeer het later opnieuw.")
+    title = norm_title(ad["title"])
+    if (old_id or ad.get("lastPosted") or ad.get("wasLive")) and old_id not in [i for i, _ in ads]:
+        # Elders opnieuw geplaatst (ander portaal of met de hand)? Dan dezelfde advertentie op titel terugvinden,
+        # zodat er geen tweede advertentie naast komt te staan.
+        taken = {a.get("mpItemId") for a in load_ads() if a["id"] != ad_id}
+        same = [i for i, t in ads if norm_title(t) == title and i not in taken]
+        if len(same) > 1:
+            raise RuntimeError("Er staan %d advertenties met deze titel op je account; het portaal weet niet welke vervangen moet worden. "
+                               "Plak de juiste link bij Bewerken en probeer het opnieuw." % len(same))
+        if same:
+            log("Deze advertentie staat nu onder nummer %s op Marktplaats%s; die wordt vervangen."
+                % (same[0], (" (was %s)" % old_id) if old_id else ""))
+            old_id = same[0]
+            update_ad(ad_id, mpItemId=old_id, mpUrl=MP + "/seller/view/" + old_id)
+        elif old_id:
+            log("Oude advertentie %s staat niet meer op Marktplaats; er wordt alleen een nieuwe geplaatst." % old_id)
+            old_id = ""
+    before = {i for i, _ in ads} - {old_id}
+    if old_id and remove_old(page, old_id):
+        # Staat nu niet meer op Marktplaats, ook als het plaatsen straks niet lukt. 'wasLive' onthoudt dat hij er
+        # wel heeft gestaan, zodat een later toch geplaatste advertentie op titel wordt teruggevonden.
+        update_ad(ad_id, mpItemId="", mpUrl="", wasLive=True)
+    checkpoint()
     open_form(page, ad)
+    checkpoint()
     _, _, verified = fill_form(page, get_ad(ad_id))
+    form_path = urlparse(page.url()).path
+    submit = json.dumps('[data-testid="place-listing-submit-button"]')
+    found = {"id": ""}
+
+    def new_ad():
+        """Geplaatst = er staat een nieuwe advertentie op het account (bij voorkeur met dezelfde titel)."""
+        new = [(i, t) for i, t in (account_ads(page, tries=1) or []) if i not in before and i != old_id]
+        found["id"] = next((i for i, t in new if norm_title(t) == title), "") or (new[0][0] if len(new) == 1 else "")
+        return bool(found["id"])
+
+    def on_form():
+        return urlparse(page.url()).path == form_path or bool(page.try_eval("!!document.querySelector(%s)" % submit, False))
+
     auto = load_settings()["autoPlace"]
     if auto and not verified:
         auto = False
         log("Automatisch plaatsen overgeslagen omdat het formulier niet klopt met de advertentie.", "warn")
+    res = False
     if auto:
+        checkpoint()
         time.sleep(2.5)  # foto's laten uploaden
         page.try_eval(r"""new Promise(res=>{let n=0;const t=setInterval(()=>{
             const busy=document.querySelector('[class*="ImageUploader"] [class*="oading" i],[class*="ImageUploader"] [class*="pinner" i]');
             if(!busy||++n>40){clearInterval(t);res(true);}},500);})""")
-        if page.try_eval("(b=>b&&!b.disabled&&(b.scrollIntoView({block:'center'}),b.click(),true))(document.querySelector('[data-testid=\"place-listing-submit-button\"]'))", False):
+        click = "(b=>!!b&&!b.disabled&&(b.scrollIntoView({block:'center'}),b.click(),true))(document.querySelector(%s))" % submit
+        if wait_for(lambda: page.eval(click), 40) is True:
             log("Op 'Plaats je advertentie' geklikt. Wachten op bevestiging van Marktplaats...")
+            res = wait_for(every(4, new_ad), 90)
+            if res is not True and not on_form():
+                # Het formulier is aangenomen, maar de advertentie staat nog niet in de lijst (bijvoorbeeld een controle door Marktplaats).
+                res = wait_for(every(6, new_ad), 150)
+                if res is not True:
+                    update_ad(ad_id, mpItemId="", mpUrl="", lastPosted=now())
+                    add_history(ad_id, "Herplaatst" if ad.get("mpItemId") else "Geplaatst")
+                    log("Marktplaats heeft het formulier aangenomen, maar de advertentie staat nog niet tussen je advertenties "
+                        "(mogelijk wordt hij nog gecontroleerd). Het nummer wordt bij de volgende keer herplaatsen vanzelf teruggevonden.", "warn")
+                    return
         else:
             auto = False
-            log("Kon de plaatsknop niet vinden.", "warn")
-    if not auto:
-        log("Controleer alles in de browser (ook verzendopties) en klik zelf op 'Plaats je advertentie'. Het portaal wacht tot dat gelukt is.", "action")
-    JOB["state"] = "waiting"
-
-    def placed():
-        u = page.url()
-        m = ITEM_RE.search(u)
-        return bool(m and m.group(1) != old_id) or ("/plaats" not in u and "marktplaats.nl" in u and "/identity/" not in u)
-
-    res = wait_for(placed, 45, can_skip=True) if auto else None
-    if auto and res is False:
-        log("Marktplaats heeft de advertentie nog niet geplaatst (mogelijk een verplicht veld of een controle). "
-            "Open de browser, maak het formulier af en klik zelf op 'Plaats je advertentie'.", "action")
-    if res is not True and res != "skip":
-        res = wait_for(placed, 1200, can_skip=True)
-    JOB["state"] = "running"
+            log("De knop 'Plaats je advertentie' is niet beschikbaar.", "warn")
     if res is not True:
-        log("Niet gezien dat de advertentie is geplaatst. Plak de nieuwe link bij Bewerken als je hem wel hebt geplaatst.", "warn")
+        if auto:
+            errs = page.try_eval(FORM_ERRORS_JS, []) or []
+            save_diagnose(page)
+            log("Marktplaats heeft de advertentie niet geplaatst%s. Maak het formulier af in de browser en klik zelf op 'Plaats je advertentie'."
+                % ((" en meldt: " + "; ".join(errs)) if errs else ""), "action")
+        else:
+            log("Controleer alles in de browser (ook verzendopties) en klik zelf op 'Plaats je advertentie'. Het portaal wacht tot dat gelukt is.", "action")
+        JOB["state"] = "waiting"
+        res = wait_for(every(5, new_ad), 1200, can_skip=True)
+        JOB["state"] = "running"
+    if res is not True:
+        log("Niet gezien dat de advertentie is geplaatst.", "warn")
         return
-    time.sleep(2)
-    u = page.url()
-    m = ITEM_RE.search(u)
-    new_id = m.group(1) if m and m.group(1) != old_id else ""
-    if not new_id:
-        page.goto(SELL_PAGE)
-        time.sleep(2)
-        known = {a.get("mpItemId") for a in load_ads()}
-        rows = page.try_eval(r"""[...document.querySelectorAll('.ad-listing[id^="ad-listing-row-"]')].map(r=>[r.id.replace('ad-listing-row-',''),
-            (r.querySelector('.description-column a')||{}).textContent||''])""", []) or []
-        new_id = next((i for i, t in rows if i not in known and i != old_id and t.strip() == ad["title"].strip()), "")
-    new_url = MP + "/seller/view/" + new_id if new_id else ""
-    update_ad(ad_id, mpItemId=new_id, mpUrl=new_url, lastPosted=now())
-    add_history(ad_id, "Herplaatst" if old_id else "Geplaatst")
-    if new_id:
-        log("Geplaatst als %s." % new_id, "ok")
-    else:
-        log("Geplaatst, maar het advertentienummer kon niet worden uitgelezen. Plak de link bij Bewerken.", "warn")
+    new_id = found["id"]
+    update_ad(ad_id, mpItemId=new_id, mpUrl=MP + "/seller/view/" + new_id, lastPosted=now())
+    add_history(ad_id, "Herplaatst" if ad.get("mpItemId") else "Geplaatst")
+    log("Geplaatst als %s." % new_id, "ok")
 
 
-def import_one(page, url):
+def import_one(page, url, live_ids=None):
     page.goto(url.split("?")[0])
     info = page.try_eval(EXTRACT_AD)
     if not info or not info.get("title"):
         raise RuntimeError("Kon de advertentie niet uitlezen op %s" % url)
     cents = info.get("priceCents") or 0
-    existing = next((a for a in load_ads() if a.get("site") != "vinted" and a.get("mpItemId") == info["itemId"]), None)
+    mine = [a for a in load_ads() if a.get("site") != "vinted"]
+    existing = next((a for a in mine if a.get("mpItemId") == info["itemId"]), None)
+    if not existing and live_ids is not None:
+        # Elders opnieuw geplaatst: dezelfde advertentie in het portaal bijwerken in plaats van een tweede aan te maken.
+        existing = next((a for a in mine if norm_title(a["title"]) == norm_title(info["title"])
+                         and a.get("mpItemId") not in live_ids), None)
     ad = upsert_ad({
         "id": existing["id"] if existing else None, "title": info["title"], "description": info["description"],
         "price": ("%d,%02d" % (cents // 100, cents % 100)) if cents else "",
@@ -823,19 +1040,21 @@ def job_import(page, url):
 
 def job_import_all(page):
     ensure_login(page)
-    time.sleep(3)
-    ids = page.try_eval(r"""[...new Set([...document.querySelectorAll('.ad-listing[id^="ad-listing-row-"]')]
-        .map(r=>r.id.replace('ad-listing-row-','')).filter(x=>/^[am]\d{8,}$/.test(x)))]""", []) or []
-    links = [MP + "/seller/view/" + x for x in ids]
-    if not links:
-        log("Geen advertentielinks gevonden op 'Mijn advertenties'. Importeer ze los via de link van elke advertentie.", "warn")
+    ads = account_ads(page)
+    if ads is None:  # terugvallen op wat er op de pagina staat
+        time.sleep(3)
+        ads = [(x, "") for x in (page.try_eval(r"""[...new Set([...document.querySelectorAll('.ad-listing[id^="ad-listing-row-"]')]
+            .map(r=>r.id.replace('ad-listing-row-','')))]""", []) or [])]
+    ids = [i for i, _ in ads if re.match(r"^[am]\d{8,}$", i or "")]
+    if not ids:
+        log("Geen advertenties gevonden op 'Mijn advertenties'. Importeer ze los via de link van elke advertentie.", "warn")
         return
-    log("%d advertenties gevonden." % len(links))
-    for link in links:
+    log("%d advertenties gevonden." % len(ids))
+    for item_id in ids:
         if JOB["cancel"]:
             raise Stop()
         try:
-            import_one(page, link)
+            import_one(page, MP + "/seller/view/" + item_id, set(ids))
         except Exception as e:
             log(str(e), "warn")
         time.sleep(2)
@@ -843,7 +1062,7 @@ def job_import_all(page):
 
 def job_open(page):
     ensure_login(page)
-    log("Chrome is open en je bent ingelogd.", "ok")
+    log("De browser is open en je bent ingelogd bij Marktplaats.", "ok")
 
 
 def job_diagnose(page):
@@ -1001,26 +1220,64 @@ def job_vinted_open(page):
     log("De browser is open en je bent ingelogd bij Vinted.", "ok")
 
 
-def vinted_delete(page, item_id):
-    gone = lambda: v_api(page, "/api/v2/item_upload/items/%s" % item_id).get("__status") in (404, 410)
-    if gone():
+def vinted_items(page, uid):
+    """Alle artikelen van het account (ook verkocht/verborgen), om een nieuw artikel te kunnen herkennen."""
+    w = v_api(page, "/api/v2/wardrobe/%s/items?page=1&per_page=100&order=relevance" % uid)
+    if "items" not in w:
+        raise RuntimeError("Vinted gaf de lijst met artikelen niet terug (code %s)." % w.get("__status"))
+    return w["items"] or []
+
+
+def vinted_delete(page, item_id, uid=None):
+    """Verwijdert het oude artikel op Vinted. Stopt de taak als dat niet lukt.
+    Met uid wordt ook in de lijst van het account gekeken of het artikel echt weg is."""
+
+    def check():
+        if v_api(page, "/api/v2/item_upload/items/%s" % item_id).get("__status") in (404, 410):
+            return True
+        return bool(uid) and item_id not in [str(i["id"]) for i in vinted_items(page, uid)]
+
+    gone = every(3, check)
+    if check():
         log("Oud artikel %s staat niet (meer) op Vinted; verwijderen overgeslagen." % item_id)
-        return
+        return True
     page.goto("%s/items/%s" % (VINTED, item_id))
-    if v_click(page, '[data-testid="item-delete-button"]', 15):
-        confirm = r"""(function(){const m=document.querySelector('[role=dialog],[class*="Dialog__dialog"],[class*="Modal"]');if(!m)return false;
-          const b=m.querySelector('[data-testid*="confirm"],[data-testid*="delete"]')||[...m.querySelectorAll('button')].find(x=>/^\s*(delete|verwijder|ja|yes|confirm|bevestig)/i.test(x.innerText||''));
+    checkpoint()
+    confirmed = False
+    opened = v_click(page, '[data-testid="item-delete-button"]', 15)
+    if opened:
+        # Bevestigingsknop in het venster dat daarna opent (op kenmerk, anders op tekst).
+        confirm = r"""(function(){const ok=x=>x.offsetParent!==null&&x.getAttribute('data-testid')!=='item-delete-button';
+          const tid=x=>x.getAttribute('data-testid')||'';
+          const txt=/^\s*(delete|delete item|yes, delete|confirm and delete|confirm|verwijder|verwijderen|artikel verwijderen|ja, verwijder|ja, verwijderen|bevestig|bevestigen|bevestigen en verwijderen)\s*$/i;
+          const box=[...document.querySelectorAll('[role=dialog],[aria-modal=true],[class*="Dialog" i],[class*="modal" i]')].filter(x=>x.offsetParent!==null||x.getClientRects().length);
+          const inBox=box.flatMap(d=>[...d.querySelectorAll('button,[role=button]')]).filter(ok);
+          const b=[...document.querySelectorAll('[data-testid="item-delete-confirmation-button"]')].find(ok)||
+                  inBox.find(x=>/confirm/i.test(tid(x))&&!/cancel|close|dismiss/i.test(tid(x)))||inBox.find(x=>txt.test(x.innerText||''))||
+                  [...document.querySelectorAll('button,[role=button]')].filter(ok).find(x=>txt.test(x.innerText||''));
           if(!b)return false;b.click();return true;})()"""
-        if wait_for(lambda: page.eval(confirm), 8) is True:
-            log("Verwijderen van het oude artikel bevestigd.")
-        else:
-            log("Bevestig het verwijderen van het oude artikel zelf in de browser.", "action")
+        confirmed = wait_for(lambda: page.eval(confirm), 10) is True
+    if confirmed:
+        log("Verwijderen van het oude artikel bevestigd.")
+        if wait_for(gone, 40) is True:
+            log("Oud artikel is verwijderd.")
+            return True
+        log("Het oude artikel staat er nog. Verwijder het zelf in de browser, of klik op Overslaan.", "action")
+    elif opened:
+        log("Bevestig het verwijderen van het oude artikel zelf in de browser, of klik op Overslaan.", "action")
     else:
         log("Kon de verwijderknop niet vinden. Verwijder het oude artikel zelf in de browser, of klik op Overslaan.", "action")
     JOB["state"] = "waiting"
     res = wait_for(gone, 300, can_skip=True)
     JOB["state"] = "running"
-    log("Oud artikel is verwijderd." if res is True else "Oud artikel staat er nog; ga toch verder met plaatsen.", "info" if res is True else "warn")
+    if res is True:
+        log("Oud artikel is verwijderd.")
+        return True
+    if res == "skip":
+        log("Verwijderen overgeslagen; het oude artikel blijft staan.", "warn")
+        return False
+    else:
+        raise RuntimeError("Het oude artikel kon niet worden verwijderd. Er is niets geplaatst, om een dubbel artikel te voorkomen.")
 
 
 def vinted_fill(page, ad):
@@ -1125,44 +1382,71 @@ def job_vinted_repost(page, ad_id):
     if not ad:
         raise RuntimeError("Advertentie niet gevonden.")
     log("Start met '%s' op Vinted." % ad["title"])
-    uid = vinted_login(page)
-    old_id = ad.get("mpItemId")
-    before = {str(i["id"]) for i in vinted_active_items(page, uid)}
+    old_id = ad.get("mpItemId") or ""
     if old_id:
-        vinted_delete(page, old_id)
+        countdown()
+    uid = vinted_login(page)
+    items = vinted_items(page, uid)
+    title = norm_title(ad["title"])
+    listed = old_id in [str(i["id"]) for i in items]
+    if (old_id or ad.get("lastPosted") or ad.get("wasLive")) and not listed:
+        # Elders opnieuw geplaatst? Dan hetzelfde artikel op titel terugvinden, zodat er geen tweede naast komt te staan.
+        taken = {a.get("mpItemId") for a in load_ads() if a["id"] != ad_id}
+        same = [str(i["id"]) for i in items if norm_title(i.get("title")) == title and str(i["id"]) not in taken
+                and not (i.get("is_closed") or i.get("is_draft") or i.get("is_hidden"))]
+        if len(same) > 1:
+            raise RuntimeError("Er staan %d artikelen met deze titel op je Vinted-account; het portaal weet niet welke vervangen moet worden." % len(same))
+        if same:
+            log("Dit artikel staat nu onder nummer %s op Vinted%s; dat wordt vervangen." % (same[0], (" (was %s)" % old_id) if old_id else ""))
+            old_id, listed = same[0], True
+            update_ad(ad_id, mpItemId=old_id, mpUrl="%s/items/%s" % (VINTED, old_id))
+    before = {str(i["id"]) for i in items}
+    if any(str(i["id"]) == old_id and i.get("is_closed") for i in items):
+        log("Het oude artikel is op Vinted al verkocht of gesloten; het blijft staan en er wordt een nieuw artikel geplaatst.", "warn")
+    elif old_id and vinted_delete(page, old_id, uid if listed else None):
+        update_ad(ad_id, mpItemId="", mpUrl="", wasLive=True)  # staat nu niet meer op Vinted, ook als het uploaden straks niet lukt
+    checkpoint()
     _, _, verified = vinted_fill(page, get_ad(ad_id))
+    found = {"id": ""}
+
+    def new_item():
+        """Geplaatst = er staat een nieuw artikel op het account (bij voorkeur met dezelfde titel)."""
+        new = [i for i in vinted_items(page, uid) if str(i["id"]) not in before and str(i["id"]) != old_id and not i.get("is_draft")]
+        hit = next((i for i in new if norm_title(i.get("title")) == title), new[0] if len(new) == 1 else None)
+        found["id"] = str(hit["id"]) if hit else ""
+        return bool(found["id"])
+
     auto = load_settings()["autoPlace"]
     if auto and not verified:
         auto = False
         log("Automatisch plaatsen overgeslagen omdat het formulier niet volledig klopt.", "warn")
-    if auto and v_click(page, '[data-testid="upload-form-save-button"]', 5):
-        log("Op 'Uploaden' geklikt. Wachten op bevestiging van Vinted...")
-    else:
-        auto = False
-        log("Controleer alles in de browser en klik zelf op 'Uploaden'. Het portaal wacht tot dat gelukt is.", "action")
-    JOB["state"] = "waiting"
-
-    def placed():
-        if "/items/new" in page.url():
-            return False
-        return bool({str(i["id"]) for i in vinted_active_items(page, uid)} - before - {old_id})
-
-    res = wait_for(placed, 60, can_skip=True) if auto else None
-    if auto and res is False:
-        log("Vinted heeft het artikel nog niet geplaatst (mogelijk een verplicht veld of een controle). "
-            "Open de browser, maak het formulier af en klik zelf op 'Uploaden'.", "action")
-    if res is not True and res != "skip":
-        res = wait_for(placed, 1200, can_skip=True)
-    JOB["state"] = "running"
+    res = False
+    if auto:
+        checkpoint()
+        if v_click(page, '[data-testid="upload-form-save-button"]', 8):
+            log("Op 'Uploaden' geklikt. Wachten op bevestiging van Vinted...")
+            res = wait_for(every(4, new_item), 90)
+        else:
+            auto = False
+            log("De uploadknop is niet beschikbaar.", "warn")
+    if res is not True:
+        if auto:
+            errs = page.try_eval(FORM_ERRORS_JS, []) or []
+            save_diagnose(page)
+            log("Vinted heeft het artikel niet geplaatst%s. Maak het formulier af in de browser en klik zelf op 'Uploaden'."
+                % ((" en meldt: " + "; ".join(errs)) if errs else ""), "action")
+        else:
+            log("Controleer alles in de browser en klik zelf op 'Uploaden'. Het portaal wacht tot dat gelukt is.", "action")
+        JOB["state"] = "waiting"
+        res = wait_for(every(8, new_item), 1200, can_skip=True)
+        JOB["state"] = "running"
     if res is not True:
         log("Niet gezien dat het artikel is geplaatst.", "warn")
         return
-    new = [i for i in vinted_active_items(page, uid) if str(i["id"]) not in before and str(i["id"]) != old_id]
-    match = next((i for i in new if (i.get("title") or "").strip() == ad["title"].strip()), new[0] if new else None)
-    new_id = str(match["id"]) if match else ""
-    update_ad(ad_id, mpItemId=new_id, mpUrl=("%s/items/%s" % (VINTED, new_id)) if new_id else "", lastPosted=now())
-    add_history(ad_id, "Herplaatst op Vinted" if old_id else "Geplaatst op Vinted")
-    log("Geplaatst op Vinted als %s." % new_id if new_id else "Geplaatst, maar het artikelnummer kon niet worden uitgelezen.", "ok" if new_id else "warn")
+    new_id = found["id"]
+    update_ad(ad_id, mpItemId=new_id, mpUrl="%s/items/%s" % (VINTED, new_id), lastPosted=now())
+    add_history(ad_id, "Herplaatst op Vinted" if ad.get("mpItemId") else "Geplaatst op Vinted")
+    log("Geplaatst op Vinted als %s." % new_id, "ok")
 
 
 # ---------------------------------------------------------------- webserver
@@ -1253,7 +1537,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/state":
             return self.send_json({"ads": load_ads(), "job": JOB, "chrome": chrome_running(), "vncPort": VNC_PORT,
-                                   "vncPassword": VNC_PASSWORD, "auth": AUTH_REQUIRED, "settings": load_settings()})
+                                   "vncPassword": VNC_PASSWORD, "auth": AUTH_REQUIRED, "settings": load_settings(), "version": VERSION})
+        if path == "/api/log":
+            return self.send_json({"log": read_log()})
         m = re.match(r"^/photos/([a-f0-9]{12})/([A-Za-z0-9._-]+)$", path)
         if m:
             fp = os.path.join(PHOTOS, m.group(1), m.group(2))
@@ -1294,7 +1580,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/import-all":
                 start_job("Alle advertenties importeren", job_import_all)
             elif path == "/api/chrome/open":
-                start_job("Chrome openen", job_open)
+                start_job("Browser openen", job_open)
             elif path == "/api/diagnose":
                 start_job("Diagnose", job_diagnose)
             elif path == "/api/settings":
