@@ -35,7 +35,7 @@ ITEM_RE = re.compile(r"\b([am]\d{8,})\b")
 
 os.makedirs(PHOTOS, exist_ok=True)
 lock = threading.RLock()
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 LOG_FILE = os.path.join(DATA, "log.jsonl")
 
 
@@ -1280,6 +1280,36 @@ def vinted_delete(page, item_id, uid=None):
         raise RuntimeError("Het oude artikel kon niet worden verwijderd. Er is niets geplaatst, om een dubbel artikel te voorkomen.")
 
 
+# Kenmerkvelden op het Vinted-formulier: code, soort (single/multi), huidige waarde en het opschrift van het veld.
+V_ATTR_FIELDS_JS = r"""[...document.querySelectorAll('[data-testid^="category-"][data-testid$="-input"]')].map(e=>{
+  const m=(e.getAttribute('data-testid')||'').match(/^category-(.+)-(single|multi)-list-input$/);if(!m)return null;
+  const box=e.closest('[class*="Cell"],li,div[data-testid]')||e.parentElement;const l=box&&box.querySelector('label,h3,[class*="title" i]');
+  return {code:m[1],kind:m[2],value:e.value||'',label:l?l.innerText.trim().slice(0,60):m[1]};}).filter(Boolean)"""
+
+
+def vinted_clear_suggestions(page, stored_codes):
+    """Vinted vult sommige kenmerken zelf in (bijvoorbeeld materiaal, op basis van foto's en titel). Wat niet in het
+    oorspronkelijke artikel stond, hoort niet in de nieuwe: aanbevolen/optionele velden worden weer leeggemaakt."""
+    for f in page.try_eval(V_ATTR_FIELDS_JS, []) or []:
+        code = f["code"]
+        if code in stored_codes or not f["value"]:
+            continue
+        cleared = False
+        if f["kind"] == "multi" and re.search(r"recommended|optional|aanbevolen|optioneel", f["label"], re.I):
+            field = '[data-testid="category-%s-multi-list-input"]' % code
+            if v_click(page, field, 5):
+                checked = ("[...document.querySelectorAll('input[id^=\"%s-checkbox-\"]')]"
+                           ".filter(i=>i.checked).map(i=>i.id.split('-').pop())" % code)
+                v_sync(page, checked, "#" + code + "-%s", [])
+            v_close_dropdown(page)
+            cleared = not (page.try_eval("(e=>e?e.value:'x')(document.querySelector(%s))" % json.dumps(field), "x") or "")
+        if cleared:
+            log("Vinted had zelf '%s: %s' ingevuld; dat stond niet in je artikel en is weer weggehaald." % (f["label"], f["value"]))
+        else:
+            log("Vinted heeft zelf '%s: %s' ingevuld. Dat stond niet in je oorspronkelijke artikel; pas het zo nodig aan op Vinted."
+                % (f["label"], f["value"]), "warn")
+
+
 def vinted_fill(page, ad):
     """Vult het Vinted-formulier in. Klikt niet op uploaden."""
     v = ad.get("vinted") or {}
@@ -1357,6 +1387,8 @@ def vinted_fill(page, ad):
     (done if price_ok else missed).append("prijs")
     if v.get("packageSizeId"):
         (done if v_click(page, "#package_type_selector_%s" % v["packageSizeId"], 5) else missed).append("pakketformaat")
+    time.sleep(1)  # voorstellen van Vinted laten binnenkomen
+    vinted_clear_suggestions(page, {a.get("code") for a in v.get("attributes") or [] if a.get("ids")})
 
     got = page.try_eval("({t:document.getElementById('title').value,d:document.getElementById('description').value,n:%s})" % photo_count, {}) or {}
     squash = lambda t: re.sub(r"\s+", "", t or "")

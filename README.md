@@ -45,6 +45,9 @@ en foto's) en herplaats je ze met één knop: het oude artikel wordt verwijderd 
 Inloggen bij Vinted doe je zelf in de browser van het portaal (tabblad Vinted). Vinted gebruikt
 botdetectie; het portaal omzeilt die niet. Krijg je een controle te zien, dan los je die zelf op.
 Ook Vinted kan accounts beperken bij het herhaaldelijk verwijderen en opnieuw plaatsen.
+Vinted vult op het formulier soms zelf kenmerken in (bijvoorbeeld *materiaal*, op basis van foto's en titel).
+Wat niet in je oorspronkelijke artikel stond, haalt het portaal bij aanbevolen velden weer weg en meldt het in
+het logboek, zodat het nieuwe artikel gelijk is aan het oude.
 
 ## Variant 1: Docker (eigen browser in de container)
 
