@@ -7,8 +7,9 @@ waarin je zelf inlogt. Wachtwoorden worden nergens door het portaal opgeslagen o
 """
 import base64, hashlib, hmac, json, os, re, shutil, socket, struct, subprocess, sys, threading, time, uuid
 import urllib.request
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(ROOT, "data")
@@ -35,7 +36,7 @@ ITEM_RE = re.compile(r"\b([am]\d{8,})\b")
 
 os.makedirs(PHOTOS, exist_ok=True)
 lock = threading.RLock()
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 LOG_FILE = os.path.join(DATA, "log.jsonl")
 
 
@@ -119,11 +120,13 @@ def upsert_ad(body):
             ad = {"id": uuid.uuid4().hex[:12], "created": now(), "photos": [], "history": []}
             ads.append(ad)
         for k in ("title", "description", "price", "priceType", "category", "mpUrl",
-                  "categoryIds", "bucketId", "attributes", "deliveryMethod", "buyNow", "site", "vinted"):
+                  "categoryIds", "bucketId", "attributes", "deliveryMethod", "buyNow", "site", "vinted", "tweakers"):
             if k in body:
                 ad[k] = (body[k] or "").strip() if isinstance(body[k], str) else body[k]
         if ad.get("site") == "vinted":
             m = re.search(r"/items/(\d+)", ad.get("mpUrl") or "")
+        elif ad.get("site") == "tweakers":
+            m = re.search(r"/aanbod/(\d+)(?:/|$)", ad.get("mpUrl") or "")
         else:
             m = ITEM_RE.search(ad.get("mpUrl") or "")
         ad["mpItemId"] = m.group(1) if m else ""
@@ -997,7 +1000,7 @@ def import_one(page, url, live_ids=None):
     if not info or not info.get("title"):
         raise RuntimeError("Kon de advertentie niet uitlezen op %s" % url)
     cents = info.get("priceCents") or 0
-    mine = [a for a in load_ads() if a.get("site") != "vinted"]
+    mine = [a for a in load_ads() if a.get("site") not in ("vinted", "tweakers")]
     existing = next((a for a in mine if a.get("mpItemId") == info["itemId"]), None)
     if not existing and live_ids is not None:
         # Elders opnieuw geplaatst: dezelfde advertentie in het portaal bijwerken in plaats van een tweede aan te maken.
@@ -1481,6 +1484,690 @@ def job_vinted_repost(page, ad_id):
     log("Geplaatst op Vinted als %s." % new_id, "ok")
 
 
+# ---------------------------------------------------------------- Tweakers (Vraag & Aanbod)
+TWEAKERS = "https://tweakers.net"
+TW_NEW = TWEAKERS + "/aanbod/nieuw/aanbod/"
+TW_MANAGER = TWEAKERS + "/aanbod/admanager/"
+TW_REL = "advertisement_form_relatedTweakbase"
+TW_WEEK_DAYS = 7  # voorwaarden V&A: niet binnen één week na plaatsing dezelfde advertentie opnieuw plaatsen
+TW_STATES = {"nieuw": "Nieuw", "goede staat": "Goed", "gebruikssporen": "Zichtbaar gebruikt", "defect": "Met gebreken"}
+TW_PRICE_TYPES = {"vraagprijs": "Vraagprijs", "ruilen": "Ruilen", "notk": "N.o.t.k.", "gratis": "Gratis"}
+TW_COSTS = {"0": "Exclusief", "1": "Inclusief", "2": "Niet van toepassing"}
+TW_DELIVERY = {"1": "Langsbrengen", "2": "Ophalen", "3": "(Pakket)post nationaal", "4": "(Pakket)post internationaal",
+               "5": "Koerier", "6": "Digitaal"}
+TW_PAYMENT = {"1": "Contant", "2": "Rembours", "3": "Bank vooraf", "4": "PayPal vooraf", "5": "Bank achteraf",
+              "6": "PayPal achteraf", "7": "Bitcoin", "9": "Betaalverzoek", "8": "Niet van toepassing"}
+TW_TITLE_WORDS = ("nieuw", "sealed", "te koop", "actie", "garantie")  # kreten die Tweakers niet in een titel toestaat
+TW_MONTHS = {"jan": 1, "feb": 2, "mrt": 3, "maa": 3, "apr": 4, "mei": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9,
+             "okt": 10, "nov": 11, "dec": 12}
+TW_DAYS = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"]
+tw_search_lock = threading.Lock()
+
+# Ingelogd = geen inloglink meer op de pagina; het eigen profielnummer staat in de link naar het eigen profiel.
+TW_ME_JS = r"""(function(){if(location.hostname!=='tweakers.net')return {on:false};
+  if(/\/my\.tnet\/login/.test(location.pathname)||document.querySelector('a[href*="/my.tnet/login"]'))return {on:true,uid:''};
+  const own=[...document.querySelectorAll('#userbar a[href*="/gallery/"]')]
+    .map(a=>(a.getAttribute('href').match(/\/gallery\/(\d+)\//)||[])[1]).find(Boolean);
+  return {on:true,uid:own||'?'};})()"""
+
+
+def tweakers_login(page):
+    """Geeft het profielnummer van het ingelogde account ('?' als dat niet te vinden is)."""
+    me = page.try_eval(TW_ME_JS, {}) or {}
+    if not me.get("uid") and not (me.get("on") and "/my.tnet/login" in page.url()):
+        page.goto(TWEAKERS + "/aanbod/")
+        me = page.try_eval(TW_ME_JS, {}) or {}
+    if not me.get("uid"):
+        if "/my.tnet/login" not in page.url():
+            page.goto(TWEAKERS + "/my.tnet/login/?location=" + TWEAKERS + "/aanbod/")
+        log("Je bent niet ingelogd bij Tweakers. Log zelf in in de browser van het portaal (tabblad Tweakers); daarna gaat het vanzelf verder.", "action")
+        JOB["state"] = "waiting"
+        ok = wait_for(lambda: bool((page.try_eval(TW_ME_JS, {}) or {}).get("uid")), 600)
+        JOB["state"] = "running"
+        if not ok:
+            raise RuntimeError("Niet ingelogd bij Tweakers binnen 10 minuten.")
+        me = page.try_eval(TW_ME_JS, {}) or {}
+        log("Ingelogd bij Tweakers.")
+    return me["uid"]
+
+
+def job_tweakers_open(page):
+    tweakers_login(page)
+    log("De browser is open en je bent ingelogd bij Tweakers.", "ok")
+
+
+# Zoeken in de producten en categorieën van Tweakers: dezelfde zoeker als op het plaatsformulier.
+TW_SEARCH_JS = r"""(async function(kw,entity){const u=new URL('/ajax/relation-editor/search/',location.origin);
+  u.searchParams.append('kw',kw);u.searchParams.append('entity',entity);u.searchParams.append('p',1);u.searchParams.append('domain','va');
+  if(entity==='category')u.searchParams.append('db','va');
+  const r=await fetch(u.toString(),{credentials:'include'});if(!r.ok)return {error:r.status};
+  const d=((await r.json())||{}).data||{};
+  return {results:(d.results||[]).map(x=>{const c=(x.derived||[]).find(y=>y.itemtype==='category');
+    return {id:x.itemid,title:x.title,path:x.itemtype==='category'?(x.prefix||''):(x.subtitle||''),
+      ok:x.itemtype==='category'?x.isForAanbod!==false:!(x.derived||[]).some(y=>y.itemtype==='category'&&y.isForAanbod===false),
+      category:c?{id:c.itemid,title:c.title,path:c.prefix||''}:null};})};})(%s,%s)"""
+
+
+def tw_search(page, kind, kw):
+    if "//tweakers.net/" not in page.url():
+        page.goto(TWEAKERS + "/aanbod/")
+    res = page.eval(TW_SEARCH_JS % (json.dumps(kw), json.dumps("category" if kind == "category" else "productedition"))) or {}
+    if "results" not in res:
+        raise RuntimeError("Tweakers gaf geen zoekresultaat (code %s)." % res.get("error"))
+    return res["results"][:10]
+
+
+def tweakers_search(kind, kw):
+    """Voor het formulier in het portaal: zoekt via de browser van het portaal, alleen als daar geen taak loopt."""
+    kw = (kw or "").strip()
+    if len(kw) < 2:
+        return []
+    if JOB["state"] in ("running", "waiting"):
+        raise RuntimeError("Er loopt nu een taak in de browser van het portaal. Zoek opnieuw als die klaar is.")
+    with tw_search_lock:
+        page = Page("tweakers.net")
+        try:
+            return tw_search(page, kind, kw)
+        finally:
+            page.close()
+
+
+# De eigen advertenties uit Advertentiebeheer (zonder de pagina in de browser te verlaten).
+TW_LIST_JS = r"""(async function(path,maxPages){const out=[];
+  for(let n=1;n<=maxPages;n++){const r=await fetch(path+(n>1?'?page='+n:''),{credentials:'include'});if(!r.ok)return null;
+    const doc=new DOMParser().parseFromString(await r.text(),'text/html');
+    const h=doc.querySelector('#contentArea h1');if(!h||!/Advertentiebeheer/i.test(h.textContent))return null;
+    for(const tr of doc.querySelectorAll('#contentArea table.listing tbody tr')){const a=tr.querySelector('p.title a[href*="/aanbod/"]');if(!a)continue;
+      const m=(a.getAttribute('href')||'').match(/\/aanbod\/(\d+)\//);if(!m)continue;
+      out.push({id:m[1],title:(a.getAttribute('title')||a.textContent||'').trim(),url:a.getAttribute('href'),
+        date:((tr.querySelector('span.date')||{}).textContent||'').trim(),
+        status:((tr.querySelector('td.pwimage')||{}).className||'').replace(/pwimage|large/g,'').trim(),
+        buttons:[...tr.querySelectorAll('.managerButtons a')].map(b=>({text:b.textContent.trim(),status:b.dataset.status||''}))});}
+    if(![...doc.querySelectorAll('#contentArea a[href*="page="]')].some(a=>new RegExp('[?&]page='+(n+1)+'(&|$)').test(a.getAttribute('href')||'')))break;}
+  return out;})(%s,%d)"""
+
+
+def tweakers_ads(page, inactive=False):
+    """Actieve (of juist de laatste inactieve) advertenties van het account, of None als Tweakers de lijst niet teruggeeft."""
+    return page.try_eval(TW_LIST_JS % (json.dumps(TW_MANAGER + ("inactief/" if inactive else "")), 2 if inactive else 10), None)
+
+
+def tw_waiting(row):
+    """Een advertentie die nog op de activatiecode wacht telt niet als geplaatst."""
+    texts = [row.get("status") or ""] + [b.get("text") or "" for b in row.get("buttons") or []]
+    return any(re.search(r"(^|[^a-z])activ", t.lower()) for t in texts)  # 'Activeren', maar niet 'Heractiveren' of 'inactief'
+
+
+def tw_parse_date(text, today=None):
+    """Datum uit de advertentielijst ('8 minuten geleden', 'zondag', '3 dec'); geeft (datum, exact) of (None, False)."""
+    today = today or datetime.now()
+    t = (text or "").strip().lower()
+    day = today.replace(hour=0, minute=0, second=0, microsecond=0)
+    if not t:
+        return None, False
+    if "geleden" in t or t in ("zojuist", "nu") or re.match(r"^\d{1,2}:\d{2}$", t):
+        return today, True
+    if t in ("vandaag", "gisteren", "eergisteren"):
+        return day - timedelta(days=("vandaag", "gisteren", "eergisteren").index(t)), False
+    if t in TW_DAYS:
+        return day - timedelta(days=(today.weekday() - TW_DAYS.index(t)) % 7 or 7), False
+    m = re.match(r"^(\d{1,2})[\s-]+([a-z]{3})[a-z.]*(?:[\s-]+'?(\d{2,4}))?$", t)
+    if m and m.group(2) in TW_MONTHS:
+        year = int(m.group(3)) if m.group(3) else today.year
+        year += 2000 if year < 100 else 0
+        try:
+            d = datetime(year, TW_MONTHS[m.group(2)], int(m.group(1)))
+        except ValueError:
+            return None, False
+        if not m.group(3) and d > today:
+            d = d.replace(year=year - 1)
+        return d, False
+    m = re.match(r"^(\d{1,2})-(\d{1,2})-(\d{4})", t)
+    if m:
+        try:
+            return datetime(int(m.group(3)), int(m.group(2)), int(m.group(1))), False
+        except ValueError:
+            pass
+    return None, False
+
+
+def tw_allowed_from(placed, exact=True):
+    """Het moment vanaf wanneer opnieuw plaatsen mag. Is alleen de dag bekend, dan telt die dag helemaal mee."""
+    return placed + timedelta(days=TW_WEEK_DAYS + (0 if exact else 1))
+
+
+def tw_placed(ad, row=None, today=None, earlier=()):
+    """Wanneer de advertentie het laatst is geplaatst of ingestuurd: (moment, exact, bron) of (None, False, ""). Bij twijfel telt de laatste datum.
+    earlier = advertenties met dezelfde titel die niet meer actief zijn (verkocht, verlopen of weggehaald)."""
+    found = []
+
+    def stamp(value, source):
+        try:
+            found.append((datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S"), True, source))
+        except (TypeError, ValueError):
+            pass
+
+    tw = ad.get("tweakers") or {}
+    stamp(ad.get("lastPosted"), "portaal")
+    stamp(tw.get("submittedAt"), "ingestuurd")
+    for r, source in [(row, "lijst")] + [(e, "eerder") for e in earlier]:
+        if r and r.get("date"):
+            found.append(tw_parse_date(r["date"], today) + (source,))
+    try:
+        found.append((datetime.strptime((tw.get("placedAt") or "")[:10], "%Y-%m-%d"), False, "import"))
+    except ValueError:
+        pass
+    found = [f for f in found if f[0] is not None]
+    return max(found, key=lambda f: tw_allowed_from(f[0], f[1])) if found else (None, False, "")
+
+
+def tw_norm_text(text):
+    lines = [re.sub(r"[ \t ]+", " ", l).strip() for l in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def tw_price(ad):
+    """Prijs zoals het formulier hem krijgt: '45' of '45,50'."""
+    return fmt_price(ad.get("price"))
+
+
+def tw_missing(ad):
+    """Wat er nog ingevuld moet worden voordat Tweakers de advertentie aanneemt."""
+    tw = ad.get("tweakers") or {}
+    out = []
+    if not (tw.get("categoryId") or tw.get("productId")):
+        out.append("categorie of product")
+    if tw.get("state") not in TW_STATES:
+        out.append("staat")
+    if (ad.get("priceType") or "vraagprijs") not in TW_PRICE_TYPES:
+        out.append("prijstype")
+    elif (ad.get("priceType") or "vraagprijs") == "vraagprijs" and not tw_price(ad):
+        out.append("prijs")
+    if not (ad.get("description") or "").strip():
+        out.append("omschrijving")
+    if len(ad.get("title") or "") > 100:
+        out.append("titel van hooguit 100 tekens")
+    return out
+
+
+TW_SET_JS = r"""(function(id,val){const e=document.getElementById(id);if(!e)return false;
+  if(e.type==='checkbox'||e.type==='radio'){if(e.checked!==!!val)e.click();return e.checked===!!val;}
+  const proto=e.tagName==='SELECT'?HTMLSelectElement.prototype:e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto,'value').set.call(e,String(val));
+  e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return e.value===String(val);})(%s,%s)"""
+TW_CHECKS_JS = r"""(function(name,want){const f=document.forms['advertisement_form'];
+  for(const e of f.querySelectorAll('input[name="'+name+'"]')){if(e.checked!==want.includes(e.value))e.click();}
+  return [...f.querySelectorAll('input[name="'+name+'"]:checked')].map(e=>e.value).sort().join()===want.slice().sort().join();})(%s,%s)"""
+TW_PICK_JS = "(function(list,id){const l=document.getElementById(list);if(!l)return null;return [...l.querySelectorAll('.resultItem,.resultItemSimple')].find(e=>new RegExp('_[a-z]'+id+'$').test(e.id))||null})"
+TW_EDITOR = "document.querySelector('twk-editor .tiptap.ProseMirror')"
+TW_EDITOR_TEXT_JS = "(function(){const e=%s;if(!e)return null;return [...e.children].map(c=>c.innerText.replace(/\\n+$/,'')).join('\\n\\n');})()" % TW_EDITOR
+# Een foto telt pas als het formulier zijn bestandsnaam van Tweakers heeft teruggekregen (het voorbeeldplaatje staat er al eerder).
+TW_UPLOADED = "((document.getElementById('advertisement_form_images_uploadedImages')||{}).value||'').split(',').filter(Boolean).length"
+TW_FILE_INPUT = "twk-multi-image-upload .image-upload-dropspot input[type=file]"
+TW_SNAP_JS = r"""(function(){const f=document.forms['advertisement_form'];if(!f)return null;const v=id=>{const e=document.getElementById(id);return e?e.value:null};
+  const chk=n=>[...f.querySelectorAll('input[name="'+n+'"]:checked')].map(e=>e.value).sort();
+  return {title:v('advertisement_form_title'),priceType:v('advertisement_form_price_priceType'),price:v('advertisement_form_price_price'),
+    age:v('advertisement_form_productAge'),ageUnknown:!!(document.getElementById('advertisement_form_productAgeUnknown')||{}).checked,
+    state:v('advertisement_form_productState'),warranty:!!(document.getElementById('advertisement_form_warranty')||{}).checked,
+    costs:v('advertisement_form_deliveryCosts'),delivery:chk('advertisement_form[deliveryMethods][]'),payment:chk('advertisement_form[paymentOptions][]'),
+    products:v('%(rel)s_products')||'',categories:v('%(rel)s_categories')||'',
+    derived:!!document.querySelector('#%(rel)s_categoryPreview .added'),
+    photos:((document.getElementById('advertisement_form_images_uploadedImages')||{}).value||'').split(',').filter(Boolean).length,
+    address:!!v('advertisement_form_address_postalCode')&&!!v('advertisement_form_address_city'),
+    activation:[...document.querySelectorAll('twk-flash-message')].some(e=>/activatie/i.test(e.textContent)),
+    submit:!!document.getElementById('advertisement_form_submit_submit')};})()""" % {"rel": TW_REL}
+# Na het opslaan: staat het formulier er nog (met meldingen), of vraagt Tweakers om de activatiecode uit de e-mail?
+TW_AFTER_JS = r"""(function(){const c=document.querySelector('#contentArea')||document.body;const form=!!document.forms['advertisement_form'];
+  const errs=[...c.querySelectorAll('[class*="error" i],twk-flash-message[error]')].filter(e=>e.offsetParent!==null&&e.children.length<3)
+    .map(e=>e.textContent.trim().replace(/\s+/g,' ').slice(0,160)).filter(Boolean);
+  return {form:form,activation:!form&&/activatiecode|activeren|activatie/i.test(c.innerText||''),errors:[...new Set(errs)].slice(0,5)};})()"""
+
+
+def tw_key(page, key, vk, shift=False):
+    for t in ("keyDown", "keyUp"):
+        prm = {"type": t, "key": key, "code": key, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": 8 if shift else 0}
+        if t == "keyDown" and key == "Enter":
+            prm["text"] = "\r"
+        page.cmd("Input.dispatchKeyEvent", prm)
+
+
+def tw_pick(page, kind, item_id, title):
+    """Kiest een product ('Product') of categorie ('Category') in de zoeker van het formulier, op nummer."""
+    field, lst = "%s_search%s" % (TW_REL, kind), "%s_%sResultlist" % (TW_REL, kind)
+    hidden = "%s_%s" % (TW_REL, "products" if kind == "Product" else "categories")
+    typed = "(function(f,v){f=document.getElementById(f);if(!f)return false;f.focus();f.value=v;f.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));return true;})(%s,%s)"
+    if not page.try_eval(typed % (json.dumps(field), json.dumps(title)), False):
+        return False
+    if wait_for(lambda: page.eval("!!%s(%s,%d)" % (TW_PICK_JS, json.dumps(lst), int(item_id))), 10) is not True:
+        page.try_eval(typed % (json.dumps(field), json.dumps("")))
+        return False
+    page.eval("%s(%s,%d).click()" % (TW_PICK_JS, json.dumps(lst), int(item_id)))
+    time.sleep(0.6)
+    return str(item_id) in (page.try_eval("document.getElementById(%s).value" % json.dumps(hidden), "") or "").split(",")
+
+
+def tw_type_description(page, text):
+    """Typt de omschrijving in de editor: een lege regel wordt een nieuwe alinea, een gewone regelovergang een nieuwe regel."""
+    want = tw_norm_text(text)
+    if page.try_eval("!!(%s&&%s.offsetParent)" % (TW_EDITOR, TW_EDITOR), False):
+        page.eval("%s.focus()" % TW_EDITOR)
+        time.sleep(0.2)
+        if (page.try_eval(TW_EDITOR_TEXT_JS, "") or "").strip():
+            page.eval("document.execCommand('selectAll')")
+            tw_key(page, "Backspace", 8)
+        for pi, para in enumerate(want.split("\n\n")):
+            if pi:
+                tw_key(page, "Enter", 13)
+            for li, line in enumerate(para.split("\n")):
+                if li:
+                    tw_key(page, "Enter", 13, shift=True)
+                if line:
+                    page.cmd("Input.insertText", {"text": line})
+        time.sleep(0.4)
+        got = page.try_eval(TW_EDITOR_TEXT_JS, "") or ""
+    else:  # broncodeweergave van de editor: daar is het gewone tekstvak zichtbaar
+        page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_description"), json.dumps(want)))
+        got = page.try_eval("document.getElementById('advertisement_form_description').value", "") or ""
+    return tw_norm_text(got) == want
+
+
+def tweakers_fill(page, ad):
+    """Vult het plaatsformulier in. Geeft (ingevuld, niet gelukt, klopt alles) terug."""
+    tw = ad.get("tweakers") or {}
+    page.goto(TW_NEW)
+    if "/my.tnet/login" in page.url():
+        tweakers_login(page)
+        page.goto(TW_NEW)
+    if wait_for(lambda: page.eval("!!document.forms['advertisement_form']"), 20) is not True:
+        raise RuntimeError("Het plaatsformulier van Tweakers is niet geladen.")
+    done, missed = [], []
+
+    def mark(name, ok):
+        (done if ok else missed).append(name)
+        return ok
+
+    product = bool(tw.get("productId")) and tw_pick(page, "Product", tw["productId"], tw.get("productTitle") or ad["title"])
+    if product:
+        done.append("product")
+    else:
+        if tw.get("productId"):
+            log("Het product '%s' is niet gevonden in de zoeker van Tweakers; de advertentie krijgt alleen de categorie." % (tw.get("productTitle") or tw["productId"]), "warn")
+        mark("categorie", bool(tw.get("categoryId")) and tw_pick(page, "Category", tw["categoryId"], tw.get("categoryTitle") or ""))
+    checkpoint()
+    title = (ad.get("title") or "").strip()
+    mark("titel", bool(page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_title"), json.dumps(title)), False)))
+    descr_ok = mark("omschrijving", tw_type_description(page, ad.get("description") or ""))
+    ptype = ad.get("priceType") if ad.get("priceType") in TW_PRICE_TYPES else "vraagprijs"
+    price_ok = True
+    if page.try_eval("document.getElementById('advertisement_form_price_priceType').value", "") != ptype:
+        price_ok = bool(page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_price_priceType"), json.dumps(ptype)), False))
+        time.sleep(2)  # na een ander prijstype maakt het formulier zelf het prijsveld even later leeg; pas daarna de prijs invullen
+    set_price = TW_SET_JS % (json.dumps("advertisement_form_price_price"), json.dumps(tw_price(ad)))
+    if ptype == "vraagprijs":
+        price_ok = price_ok and bool(page.try_eval(set_price, False))
+    mark("prijs", price_ok)
+    age = tw.get("age")
+    if age in (None, ""):
+        mark("leeftijd", bool(page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_productAgeUnknown"), "true"), False)))
+    else:
+        page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_productAgeUnknown"), "false"))
+        mark("leeftijd", bool(page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_productAge"), json.dumps(str(int(age)))), False)))
+    mark("staat", bool(page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_productState"), json.dumps(tw.get("state") or "")), False)))
+    page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_warranty"), "true" if tw.get("warranty") else "false"))
+    if tw.get("deliveryCosts") in TW_COSTS:
+        mark("verzendkosten", bool(page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_deliveryCosts"), json.dumps(tw["deliveryCosts"])), False)))
+    # Verzending en betaling: alleen aanpassen als de advertentie eigen keuzes heeft; anders gelden je voorkeuren bij Tweakers.
+    for key, name, label in (("deliveryMethods", "advertisement_form[deliveryMethods][]", "verzending"),
+                             ("paymentOptions", "advertisement_form[paymentOptions][]", "betaling")):
+        if tw.get(key):
+            mark(label, bool(page.try_eval(TW_CHECKS_JS % (json.dumps(name), json.dumps([str(x) for x in tw[key]])), False)))
+    if tw.get("link"):
+        page.try_eval(TW_SET_JS % (json.dumps("advertisement_form_link"), json.dumps(tw["link"])))
+    checkpoint()
+    paths = [os.path.join(PHOTOS, ad["id"], f) for f in (ad.get("photos") or [])[:30]]
+    paths = [p for p in paths if os.path.isfile(p)]
+    for i, path in enumerate(paths):  # één voor één, zodat de volgorde van de foto's gelijk blijft
+        if not page.set_files([path], TW_FILE_INPUT) or wait_for(lambda: (page.try_eval(TW_UPLOADED, 0) or 0) >= i + 1, 90) is not True:
+            log("Foto %d is niet geüpload." % (i + 1), "warn")
+            break
+    snap = page.try_eval(TW_SNAP_JS, None) or {}
+    if ptype == "vraagprijs" and fmt_price(snap.get("price")) != tw_price(ad):  # door het formulier zelf gewist: nog één keer invullen
+        page.try_eval(set_price)
+        time.sleep(1.5)
+        snap = page.try_eval(TW_SNAP_JS, None) or {}
+    if paths:
+        mark("%d foto's" % len(paths) if len(paths) != 1 else "1 foto", snap.get("photos") == len(paths))
+    checks = {
+        "titel": snap.get("title") == title, "omschrijving": descr_ok,
+        "prijs": snap.get("priceType") == ptype and (ptype != "vraagprijs" or fmt_price(snap.get("price")) == tw_price(ad)),
+        "staat": snap.get("state") == tw.get("state"),
+        "leeftijd": snap.get("ageUnknown") is True if age in (None, "") else (snap.get("age") == str(int(age)) and not snap.get("ageUnknown")),
+        "product": not product or (str(tw.get("productId")) in (snap.get("products") or "").split(",") and bool(snap.get("derived"))),
+        "categorie": product or str(tw.get("categoryId")) in (snap.get("categories") or "").split(","),
+        "foto's": snap.get("photos") == len(paths), "garantie": snap.get("warranty") == bool(tw.get("warranty")),
+        "verzendkosten": tw.get("deliveryCosts") not in TW_COSTS or snap.get("costs") == tw["deliveryCosts"],
+        "verzending": not tw.get("deliveryMethods") or snap.get("delivery") == sorted(str(x) for x in tw["deliveryMethods"]),
+        "betaling": not tw.get("paymentOptions") or snap.get("payment") == sorted(str(x) for x in tw["paymentOptions"]),
+        "postcode en woonplaats": bool(snap.get("address")), "opslaanknop": bool(snap.get("submit"))}
+    wrong = [k for k, ok in checks.items() if not ok]
+    if snap and not snap.get("address"):
+        log("Postcode of woonplaats ontbreekt op het formulier. Vul die in bij je profiel op Tweakers.", "warn")
+    verified = not missed and not wrong
+    log("Ingevuld: %s." % ", ".join(done) if done else "Er is niets ingevuld.", "info" if done else "warn")
+    if missed:
+        log("Niet gelukt: %s." % ", ".join(missed), "warn")
+    elif wrong:
+        log("Het formulier wijkt af van wat het portaal heeft ingevuld bij: %s." % ", ".join(wrong), "warn")
+    return done, missed, verified, bool(snap.get("activation"))
+
+
+def tweakers_remove(page, item_id):
+    """Haalt een actieve advertentie weg via Advertentiebeheer. True = weg, False = overgeslagen; anders een foutmelding."""
+    def gone():
+        cur = tweakers_ads(page)
+        return cur is not None and item_id not in [a["id"] for a in cur]
+
+    page.goto(TW_MANAGER)
+    btn = r"""(function(mode){const tr=[...document.querySelectorAll('#contentArea table.listing tbody tr')].find(tr=>tr.querySelector('a[href*="/aanbod/%s/"]'));
+      const b=tr&&[...tr.querySelectorAll('.managerButtons a[data-popup="twk-va-ad-status-popup"]')].find(b=>{
+        const t=[b.textContent,b.title,b.dataset.status,b.parentElement.className].join(' ');return /verwijder|intrek|ingetrokken|delete|remove/i.test(t)&&!/verkocht|sold/i.test(t);});
+      if(mode==='has')return !!b;if(!b)return null;if(mode==='label')return (b.textContent.trim()||b.title||b.dataset.status||'').trim();b.click();return true;})""" % item_id
+    confirm = "document.querySelector('twk-va-ad-status-popup .popup__footer .confirm')"
+    started = False
+    if page.try_eval(btn + '("has")', False):
+        label = page.try_eval(btn + '("label")', "") or ""
+        page.eval(btn + '("click")')
+        if wait_for(lambda: page.eval("!!(%s&&%s.offsetParent)" % (confirm, confirm)), 12) is True:
+            asked = page.try_eval("(document.querySelector('twk-va-ad-status-popup .popup__title')||{}).textContent", "") or ""
+            checkpoint()
+            page.eval("%s.click()" % confirm)
+            started = True
+            log("Oude advertentie afgemeld via '%s'%s. Wachten tot Tweakers hem uit de lijst haalt..." % (label, (" (%s)" % asked.strip()) if asked.strip() else ""))
+    if started and wait_for(every(3, gone), 60) is True:
+        log("De oude advertentie staat niet meer bij je actieve advertenties.")
+        return True
+    log("Het portaal kon de oude advertentie niet zelf weghalen. Verwijder hem in de browser (Advertentiebeheer op Tweakers); daarna gaat het vanzelf verder. "
+        "Met Overslaan stopt de taak zonder iets te plaatsen.", "action")
+    JOB["state"] = "waiting"
+    res = wait_for(every(6, gone), 1200, can_skip=True)
+    JOB["state"] = "running"
+    if res is True:
+        log("De oude advertentie staat niet meer bij je actieve advertenties.")
+        return True
+    if res == "skip":
+        return False
+    raise RuntimeError("De oude advertentie staat nog op Tweakers. Er is niets geplaatst, om een dubbele advertentie te voorkomen.")
+
+
+def job_tweakers_repost(page, ad_id):
+    ad = get_ad(ad_id)
+    if not ad:
+        raise RuntimeError("Advertentie niet gevonden.")
+    log("Start met '%s' op Tweakers." % ad["title"])
+    missing = tw_missing(ad)
+    if missing:
+        raise RuntimeError("Nog niet compleet voor Tweakers. Vul bij Bewerken in: %s." % ", ".join(missing))
+    old_id = ad.get("mpItemId") or ""
+    was_live = bool(old_id)
+    if old_id:
+        countdown()
+    tweakers_login(page)
+    ads = tweakers_ads(page)
+    if ads is None:
+        raise RuntimeError("Tweakers gaf de lijst met je advertenties niet terug. Er is niets veranderd.")
+    title = norm_title(ad["title"])
+    row = next((a for a in ads if a["id"] == old_id), None)
+    adopted = False
+    if not row:
+        # Staat dezelfde advertentie (zelfde titel) onder een ander nummer op het account? Bijvoorbeeld elders opnieuw geplaatst,
+        # of pas geactiveerd nadat het portaal was gestopt met wachten. Dan komt er geen tweede naast te staan.
+        taken = {a.get("mpItemId") for a in load_ads() if a["id"] != ad_id and a.get("site") == "tweakers"}
+        same = [a for a in ads if norm_title(a["title"]) == title and a["id"] not in taken]
+        if len(same) > 1:
+            raise RuntimeError("Er staan %d advertenties met deze titel op je Tweakers-account; het portaal weet niet welke vervangen moet worden." % len(same))
+        if same:
+            row, adopted = same[0], True
+            seen, seen_exact = tw_parse_date(row.get("date"))
+            tw = dict(ad.get("tweakers") or {})
+            if seen:
+                tw["placedAt"] = seen.strftime("%Y-%m-%d")
+            url = row.get("url") or "/aanbod/%s/" % row["id"]
+            update_ad(ad_id, mpItemId=row["id"], mpUrl=(TWEAKERS + url) if url.startswith("/") else url, tweakers=tw)
+            if not was_live:
+                # Een concept haalt nooit iets weg: de advertentie staat er al, dus alleen koppelen.
+                again = tw_allowed_from(seen, seen_exact) if seen else None
+                log("Deze advertentie staat al op Tweakers (nummer %s) en is nu gekoppeld; er is niets nieuws geplaatst. Met Herplaatsen vervang je hem%s."
+                    % (row["id"], (" (kan vanaf %s)" % again.strftime("%d-%m-%Y %H:%M")) if again and again > datetime.now() else ""), "ok")
+                return
+            log("Deze advertentie staat nu onder nummer %s op Tweakers (was %s); die wordt vervangen." % (row["id"], old_id))
+            old_id = row["id"]
+            ad = get_ad(ad_id)
+    # Weekregel van Tweakers: niet opnieuw plaatsen binnen een week na plaatsing. Ook een advertentie met dezelfde titel die
+    # kort geleden is geplaatst en nu niet meer actief is telt mee, net als een insturing die nog op activatie wacht.
+    inactive = tweakers_ads(page, True)
+    if inactive is None:
+        log("Tweakers gaf de lijst met niet-actieve advertenties niet terug; de weekcontrole gebruikt alleen wat het portaal zelf weet.", "warn")
+    earlier = [a for a in inactive or [] if norm_title(a["title"]) == title]
+    if row and tw_parse_date(row.get("date"))[0] is None and (adopted or not ad.get("lastPosted")):
+        raise RuntimeError("Het portaal kan niet zien wanneer deze advertentie is geplaatst. Tweakers staat opnieuw plaatsen pas een week na plaatsing toe; er is niets veranderd.")
+    placed, exact, source = tw_placed(ad, row, earlier=earlier)
+    if placed is not None and datetime.now() < tw_allowed_from(placed, exact):
+        why = {"eerder": " Op je account staat een eerdere advertentie met deze titel, geplaatst op %s." % placed.strftime("%d-%m-%Y"),
+               "ingestuurd": " Het portaal heeft deze advertentie op %s ingestuurd; wacht hij nog op activatie, gebruik dan de code uit de e-mail van Tweakers."
+                             % placed.strftime("%d-%m-%Y %H:%M")}.get(source, "")
+        raise RuntimeError("Tweakers staat niet toe dat je binnen een week na plaatsing dezelfde advertentie opnieuw plaatst.%s Opnieuw plaatsen kan vanaf %s. Er is niets veranderd."
+                           % (why, tw_allowed_from(placed, exact).strftime("%d-%m-%Y %H:%M")))
+    words = [w for w in TW_TITLE_WORDS if re.search(r"(?<![a-z])%s(?![a-z])" % re.escape(w), ad["title"].lower())]
+    if words:
+        log("Let op: Tweakers staat woorden als '%s' niet toe in een titel; de advertentie kan daarom worden verwijderd." % "', '".join(words), "warn")
+    before = {a["id"] for a in ads}
+    if row:
+        if not tweakers_remove(page, old_id):
+            log("Overgeslagen. Er is niets geplaatst.", "warn")
+            return
+        update_ad(ad_id, mpItemId="", mpUrl="", wasLive=True)  # staat nu niet meer op Tweakers, ook als het plaatsen straks niet lukt
+    elif old_id:
+        log("De oude advertentie staat niet meer bij je actieve advertenties; er wordt een nieuwe geplaatst.")
+        update_ad(ad_id, mpItemId="", mpUrl="", wasLive=True)
+    checkpoint()
+    _, _, verified, activation = tweakers_fill(page, get_ad(ad_id))
+    found = {"id": "", "url": ""}
+
+    def new_ad():
+        """Geplaatst = er staat een nieuwe advertentie bij de actieve advertenties (bij voorkeur met dezelfde titel)."""
+        cur = tweakers_ads(page)
+        if cur is None:
+            return False
+        new = [a for a in cur if a["id"] not in before and a["id"] != old_id and not tw_waiting(a)]
+        hit = next((a for a in new if norm_title(a["title"]) == title), new[0] if len(new) == 1 else None)
+        found.update(id=hit["id"], url=hit.get("url") or "") if hit else found.update(id="", url="")
+        return bool(hit)
+
+    auto = load_settings()["autoPlace"]
+    if auto and not verified:
+        auto = False
+        log("Automatisch plaatsen overgeslagen omdat het formulier niet volledig klopt.", "warn")
+    res = False
+    asked = False
+    if auto:
+        checkpoint()
+        if page.try_eval("(function(){const b=document.getElementById('advertisement_form_submit_submit');if(!b||b.disabled)return false;b.click();return true;})()", False):
+            log("Op 'Advertentie opslaan' geklikt. Wachten op bevestiging van Tweakers...")
+            res = wait_for(every(4, new_ad), 45)
+        else:
+            auto = False
+            log("De knop 'Advertentie opslaan' is niet beschikbaar.", "warn")
+    if res is not True:
+        after = page.try_eval(TW_AFTER_JS, {}) or {}
+        logged_in = bool((page.try_eval(TW_ME_JS, {}) or {}).get("on"))
+        if auto and logged_in and (after.get("activation") or (activation and not after.get("form"))):
+            asked = True
+            update_ad(ad_id, tweakers=dict((get_ad(ad_id) or {}).get("tweakers") or {}, submittedAt=now()))
+            log("Tweakers heeft een e-mail met een activatiecode gestuurd. Vul die code in in de browser van het portaal of gebruik de link in de e-mail; "
+                "daarna gaat het vanzelf verder. Tip van Tweakers: met tweestapsverificatie op je account is deze stap niet nodig.", "action")
+        elif auto:
+            save_diagnose(page)
+            errs = after.get("errors") or []
+            log("Tweakers heeft de advertentie niet geplaatst%s. Maak het formulier af in de browser en klik zelf op 'Advertentie opslaan'."
+                % ((" en meldt: " + "; ".join(errs)) if errs else ""), "action")
+        else:
+            log("Controleer alles in de browser en klik zelf op 'Advertentie opslaan'. Het portaal wacht tot dat gelukt is.", "action")
+        JOB["state"] = "waiting"
+        res = wait_for(every(8, new_ad), 1800 if asked else 1200, can_skip=True)
+        JOB["state"] = "running"
+    if res is not True:
+        log("De advertentie is ingestuurd, maar staat nog niet bij je actieve advertenties. Activeer hem met de code uit de e-mail van Tweakers en klik daarna "
+            "nog een keer op Plaatsen: het portaal koppelt hem dan, zonder iets nieuws te plaatsen." if asked else "Niet gezien dat de advertentie is geplaatst.", "warn")
+        return
+    new_id = found["id"]
+    update_ad(ad_id, mpItemId=new_id, mpUrl=found["url"] or "%s/aanbod/%s/" % (TWEAKERS, new_id), lastPosted=now())
+    add_history(ad_id, "Herplaatst op Tweakers" if ad.get("mpItemId") else "Geplaatst op Tweakers")
+    log("Geplaatst op Tweakers als %s." % new_id, "ok")
+
+
+# Een advertentie uitlezen van zijn eigen pagina (werkt ook voor verlopen advertenties, die je niet meer kunt bewerken).
+TW_EXTRACT_JS = r"""(function(){const q=s=>document.querySelector(s);const specs={};
+  for(const tr of document.querySelectorAll('table.adDetails.main tr')){const th=tr.querySelector('th'),td=tr.querySelector('td');
+    if(th&&td)specs[th.textContent.trim().toLowerCase()]=td.textContent.trim().replace(/\s+/g,' ');}
+  const d=q('#advertisementDescription .ugcContent');
+  const pw=q('.adLinks a[href*="/pricewatch/"]');const pm=pw&&pw.getAttribute('href').match(/\/pricewatch\/(\d+)\/([^.\/#]+)/);
+  const cat=[...document.querySelectorAll('.rbEntitylist a[href$="/aanbod/"]')].find(a=>!/\/(merk|serie)\//.test(a.getAttribute('href')));
+  const og=q('meta[property="og:title"]');const m=location.pathname.match(/\/aanbod\/(\d+)\//);
+  const owner=q('.adverteerder a[href*="/gallery/"]');
+  return {id:m?m[1]:'',title:((og&&og.content)||'').trim(),specs:specs,description:d?d.innerText.trim():'',
+    photos:[...new Set([...document.querySelectorAll('.imageCarousel a[href*="/m/"]')].map(a=>a.href))],
+    product:pm?{id:+pm[1],words:pm[2].replace(/-/g,' ')}:null,category:cat?cat.textContent.trim():'',
+    uid:owner?((owner.getAttribute('href').match(/\/gallery\/(\d+)\//)||[])[1]||''):''};})()"""
+
+
+def tw_from_specs(specs):
+    """Zet de kenmerken van de advertentiepagina om naar de waarden van het plaatsformulier."""
+    def key_of(table, text):
+        return next((k for k, v in table.items() if v.lower() == (text or "").strip().lower()), None)
+
+    def keys_of(table, text):
+        parts = [x.strip() for x in re.split(r",| en ", text or "") if x.strip()]
+        return [k for k in (key_of(table, x) for x in parts) if k]
+
+    price_txt = (specs.get("vraagprijs") or specs.get("prijs") or "").strip()
+    ptype, price = "vraagprijs", ""
+    if "€" in price_txt:
+        num = re.sub(r"[^\d,]", "", price_txt.replace(".", "")).rstrip(",")
+        price = num if "," in num else num + ",00"
+    else:
+        ptype = {"n.o.t.k.": "notk", "gratis": "gratis", "ruilen": "ruilen"}.get(price_txt.lower(), "notk")
+    m = re.match(r"^(\d+)", specs.get("leeftijd") or "")
+    return ptype, price, {
+        "state": key_of(TW_STATES, specs.get("staat")) or "", "age": int(m.group(1)) if m else None,
+        "warranty": (specs.get("garantie") or "").strip().lower().startswith("ja"),
+        "deliveryCosts": key_of(TW_COSTS, specs.get("verzendkosten")) or "",
+        "deliveryMethods": keys_of(TW_DELIVERY, specs.get("verzending")), "paymentOptions": keys_of(TW_PAYMENT, specs.get("betaling"))}
+
+
+def tweakers_import_one(page, url, uid, row=None, seen=None):
+    """row = de regel uit de actieve lijst (dan houdt de advertentie zijn nummer); seen = de regel uit de inactieve lijst."""
+    m = re.search(r"tweakers\.net/aanbod/(\d+)(?:/|$)", url or "")
+    if not m:
+        raise RuntimeError("Dit is geen link naar een advertentie in Vraag & Aanbod van Tweakers.")
+    page.goto("%s/aanbod/%s/" % (TWEAKERS, m.group(1)))
+    info = page.try_eval(TW_EXTRACT_JS, None) or {}
+    if not info.get("title") or info.get("id") != m.group(1):
+        raise RuntimeError("Kon de advertentie niet uitlezen op %s" % url)
+    if uid != "?" and info.get("uid") and info["uid"] != uid:
+        raise RuntimeError("'%s' is geen advertentie van jouw account; het portaal importeert alleen je eigen advertenties." % info["title"])
+    ptype, price, tw = tw_from_specs(info.get("specs") or {})
+    if info.get("category"):
+        hit = next((c for c in tw_search(page, "category", info["category"]) if c["title"].lower() == info["category"].lower()), None)
+        if hit:
+            tw.update(categoryId=hit["id"], categoryTitle=hit["title"])
+    if info.get("product"):
+        hit = next((p for p in tw_search(page, "product", info["product"]["words"]) if p["id"] == info["product"]["id"]), None)
+        if hit:
+            tw.update(productId=hit["id"], productTitle=hit["title"])
+            if hit.get("category") and not tw.get("categoryId"):
+                tw.update(categoryId=hit["category"]["id"], categoryTitle=hit["category"]["title"])
+    placed, _ = tw_parse_date((row or seen or {}).get("date"))
+    if placed:
+        tw["placedAt"] = placed.strftime("%Y-%m-%d")
+    mine = [a for a in load_ads() if a.get("site") == "tweakers"]
+    existing = next((a for a in mine if a.get("mpItemId") == info["id"]), None) or next(
+        (a for a in mine if not a.get("mpItemId") and norm_title(a["title"]) == norm_title(info["title"])), None)
+    ad = upsert_ad({"id": existing["id"] if existing else None, "site": "tweakers", "title": info["title"], "description": info.get("description") or "",
+                    "price": price, "priceType": ptype, "category": tw.get("categoryTitle") or info.get("category") or "",
+                    "mpUrl": "%s/aanbod/%s/" % (TWEAKERS, info["id"]) if row else "", "tweakers": tw})
+    if not existing or not existing.get("photos"):
+        folder = os.path.join(PHOTOS, ad["id"])
+        os.makedirs(folder, exist_ok=True)
+        names = []
+        for i, src in enumerate((info.get("photos") or [])[:30]):
+            if urlparse(src).scheme != "https" or urlparse(src).hostname != "tweakers.net":
+                continue
+            try:
+                req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    raw = r.read(25 * 1024 * 1024)
+                fn = "%02d-foto.jpg" % (i + 1)
+                with open(os.path.join(folder, fn), "wb") as f:
+                    f.write(raw)
+                names.append(fn)
+            except Exception as e:
+                log("Foto %d niet opgehaald: %s" % (i + 1, e), "warn")
+        update_ad(ad["id"], photos=names)
+    add_history(ad["id"], "Geïmporteerd van Tweakers")
+    todo = tw_missing(get_ad(ad["id"]))
+    log("Geïmporteerd: %s (%d foto's)%s." % (info["title"], len(get_ad(ad["id"])["photos"]),
+                                             ("; nog invullen bij Bewerken: " + ", ".join(todo)) if todo else ""), "ok")
+
+
+def job_tweakers_import(page, url):
+    uid = tweakers_login(page)
+    ads = tweakers_ads(page) or []
+    m = re.search(r"/aanbod/(\d+)", url or "")
+    # Alleen een advertentie die nu actief is houdt zijn nummer; een verlopen advertentie komt als concept in het portaal.
+    row = next((a for a in ads if m and a["id"] == m.group(1)), None)
+    seen = None if row else next((a for a in tweakers_ads(page, True) or [] if m and a["id"] == m.group(1)), None)
+    tweakers_import_one(page, url, uid, row, seen)
+
+
+def job_tweakers_import_all(page):
+    uid = tweakers_login(page)
+    ads = tweakers_ads(page)
+    if ads is None:
+        raise RuntimeError("Tweakers gaf de lijst met je advertenties niet terug.")
+    if not ads:
+        log("Je hebt op dit moment geen actieve advertenties op Tweakers. Een verlopen advertentie kun je importeren via zijn link.", "warn")
+        return
+    log("%d actieve advertenties gevonden." % len(ads))
+    for a in ads:
+        checkpoint()
+        try:
+            tweakers_import_one(page, a["url"], uid, a)
+        except Exception as e:
+            log(str(e), "warn")
+        time.sleep(1.5)
+
+
+def copy_ad(ad_id, site):
+    """Maakt van een advertentie een concept voor een andere site (titel, tekst, prijs en foto's gaan mee)."""
+    src = get_ad(ad_id)
+    if not src or site != "tweakers":
+        raise RuntimeError("Kopiëren kan alleen naar Tweakers.")
+    ad = upsert_ad({"site": site, "title": (src.get("title") or "")[:100], "description": src.get("description") or "",
+                    "price": src.get("price") or "", "priceType": "vraagprijs", "category": "", "mpUrl": "", "tweakers": {}})
+    folder = os.path.join(PHOTOS, ad["id"])
+    os.makedirs(folder, exist_ok=True)
+    names = []
+    for fn in src.get("photos") or []:
+        try:
+            shutil.copyfile(os.path.join(PHOTOS, src["id"], fn), os.path.join(folder, fn))
+            names.append(fn)
+        except OSError:
+            pass
+    update_ad(ad["id"], photos=names)
+    add_history(ad["id"], "Gekopieerd van %s" % {"vinted": "Vinted"}.get(src.get("site"), "Marktplaats"))
+    return get_ad(ad["id"])
+
+
 # ---------------------------------------------------------------- webserver
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -1572,6 +2259,12 @@ class Handler(BaseHTTPRequestHandler):
                                    "vncPassword": VNC_PASSWORD, "auth": AUTH_REQUIRED, "settings": load_settings(), "version": VERSION})
         if path == "/api/log":
             return self.send_json({"log": read_log()})
+        if path == "/api/tweakers/search":
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                return self.send_json({"results": tweakers_search((q.get("kind") or [""])[0], (q.get("q") or [""])[0])})
+            except Exception as e:
+                return self.send_json({"error": str(e)}, 400)
         m = re.match(r"^/photos/([a-f0-9]{12})/([A-Za-z0-9._-]+)$", path)
         if m:
             fp = os.path.join(PHOTOS, m.group(1), m.group(2))
@@ -1589,7 +2282,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.origin_ok() and self.handle_auth(path, body)
             if not self.allowed():
                 return
-            m = re.match(r"^/api/ads/([a-f0-9]{12})/(repost|delete)$", path)
+            m = re.match(r"^/api/ads/([a-f0-9]{12})/(repost|delete|copy)$", path)
             if path == "/api/ads":
                 if not (body.get("title") or "").strip():
                     raise RuntimeError("Titel is verplicht.")
@@ -1597,14 +2290,25 @@ class Handler(BaseHTTPRequestHandler):
             if m and m.group(2) == "delete":
                 delete_ad(m.group(1))
                 return self.send_json({"ok": True})
+            if m and m.group(2) == "copy":
+                return self.send_json({"ad": copy_ad(m.group(1), body.get("site"))})
             if m and m.group(2) == "repost":
                 ad = get_ad(m.group(1)) or {}
-                if ad.get("site") == "vinted":
+                if ad.get("site") == "tweakers":
+                    start_job("%s op Tweakers: %s" % ("Herplaatsen" if ad.get("mpItemId") else "Plaatsen", ad.get("title", "")),
+                              job_tweakers_repost, m.group(1), host="tweakers.net")
+                elif ad.get("site") == "vinted":
                     start_job("Herplaatsen op Vinted: %s" % ad.get("title", ""), job_vinted_repost, m.group(1), host="vinted.nl")
                 else:
                     start_job("Herplaatsen: %s" % ad.get("title", ""), job_repost, m.group(1))
             elif path == "/api/vinted/import-all":
                 start_job("Vinted-artikelen importeren", job_vinted_import_all, host="vinted.nl")
+            elif path == "/api/tweakers/open":
+                start_job("Tweakers openen", job_tweakers_open, host="tweakers.net")
+            elif path == "/api/tweakers/import-all":
+                start_job("Tweakers-advertenties importeren", job_tweakers_import_all, host="tweakers.net")
+            elif path == "/api/tweakers/import":
+                start_job("Importeren van Tweakers", job_tweakers_import, (body.get("url") or "").strip(), host="tweakers.net")
             elif path == "/api/vinted/open":
                 start_job("Vinted openen", job_vinted_open, host="vinted.nl")
             elif path == "/api/import":

@@ -62,6 +62,12 @@ textarea{min-height:160px;resize:vertical}
 .tabs span{font-weight:400;color:var(--mute);font-size:13px}
 .tools{margin-top:28px;color:var(--mute);font-size:13px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
 .tools button{font-size:13px;padding:4px 10px}
+.found{display:grid;gap:4px;font-size:13px;color:var(--mute)}
+.found button{text-align:left;display:grid;gap:1px;padding:6px 10px}
+.found small,.hint{color:var(--mute);font-size:12px}
+.chip{display:inline-flex;gap:8px;align-items:center;background:var(--soft);border-radius:99px;padding:3px 6px 3px 12px;font-size:13px;color:var(--ink)}
+.chip button{border:0;background:none;padding:0 6px;font-size:15px;line-height:1}
+.hint{margin:0}
 @media (max-width:640px){.ad{grid-template-columns:64px 1fr}.ad img,.ad .ph{width:64px;height:52px}.ad .acts{grid-column:1/-1;justify-content:flex-start}.row{grid-template-columns:1fr}}
 </style>
 </head>
@@ -71,15 +77,16 @@ textarea{min-height:160px;resize:vertical}
   <span class="status"><span class="dot" id="dot"></span><span id="chromeTxt">Chrome niet gestart</span></span>
   <button id="btnChrome">Browser openen / inloggen</button>
   <a id="btnVnc" target="_blank" rel="noopener" hidden><button type="button">Browser bekijken</button></a>
-  <button id="btnImport" data-site="marktplaats">Importeren</button>
+  <button id="btnImport" data-site="marktplaats tweakers">Importeren</button>
   <button id="btnVintedImport" data-site="vinted">Artikelen importeren</button>
-  <button class="primary" id="btnNew" data-site="marktplaats">Nieuwe advertentie</button>
+  <button class="primary" id="btnNew" data-site="marktplaats tweakers">Nieuwe advertentie</button>
   <button id="btnLogout" hidden>Uitloggen</button>
 </header>
 <main>
   <nav class="tabs" id="tabs">
     <button data-tab="marktplaats">Marktplaats <span id="cntMp"></span></button>
     <button data-tab="vinted">Vinted <span id="cntVi"></span></button>
+    <button data-tab="tweakers">Tweakers <span id="cntTw"></span></button>
   </nav>
   <div id="job"></div>
   <div id="ads"></div>
@@ -89,6 +96,10 @@ textarea{min-height:160px;resize:vertical}
   </div>
   <div class="tools" style="margin-top:12px">
     <button id="btnLog">Logboek</button><span id="ver"></span>
+  </div>
+  <div class="tools" style="margin-top:12px" data-site="tweakers">
+    <span>Hulpmiddelen:</span>
+    <button id="btnTwImportAll">Alle actieve advertenties van mijn account importeren</button>
   </div>
   <div class="tools" style="margin-top:12px" data-site="marktplaats">
     <span>Hulpmiddelen:</span>
@@ -107,7 +118,29 @@ textarea{min-height:160px;resize:vertical}
         <option value="FIXED">Vaste prijs</option><option value="FAST_BID">Bieden</option>
         <option value="FREE">Gratis</option><option value="SEE_DESCRIPTION">Zie omschrijving</option>
         <option value="OTHER">Anders</option></select></label>
+      <label data-site="tweakers">Prijstype<select name="twPriceType">
+        <option value="vraagprijs">Vraagprijs</option><option value="notk">N.o.t.k.</option>
+        <option value="ruilen">Ruilen</option><option value="gratis">Gratis</option></select></label>
       <label>Prijs (€)<input name="price" inputmode="decimal" placeholder="25,00"></label>
+    </div>
+    <div data-site="tweakers" style="display:grid;gap:12px">
+      <label>Product op Tweakers (optioneel; een gekoppelde advertentie wordt beter gevonden)
+        <input id="twProdQ" placeholder="Zoek product, bijv. Apple Watch Ultra 2" autocomplete="off"></label>
+      <div id="twProdSel"></div><div class="found" id="twProdRes"></div>
+      <label>Categorie op Tweakers<input id="twCatQ" placeholder="Zoek categorie, bijv. Smartwatches" autocomplete="off"></label>
+      <div id="twCatSel"></div><div class="found" id="twCatRes"></div>
+      <div class="row">
+        <label>Staat<select name="twState"><option value="">— kies —</option><option value="nieuw">Nieuw</option>
+          <option value="goede staat">Goed</option><option value="gebruikssporen">Zichtbaar gebruikt</option>
+          <option value="defect">Met gebreken</option></select></label>
+        <label>Leeftijd in maanden (leeg = onbekend)<input name="twAge" inputmode="numeric" placeholder="12"></label>
+      </div>
+      <div class="row">
+        <label>Verzendkosten<select name="twCosts"><option value="">Zoals op Tweakers ingesteld</option><option value="0">Exclusief</option>
+          <option value="1">Inclusief</option><option value="2">Niet van toepassing</option></select></label>
+        <label style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px;align-self:end;padding-bottom:8px"><input type="checkbox" name="twWarranty" style="width:auto"> Garantie aanwezig</label>
+      </div>
+      <p class="hint" id="twHint"></p>
     </div>
     <label data-site="marktplaats" style="display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" name="buyNow" style="width:auto"> Direct Kopen toestaan (bij vaste prijs)</label>
     <label data-site="marktplaats">Categorie (geheugensteun bij het plaatsen)<input name="category" placeholder="Bijv. Fietsen en Brommers > Fietsen | Heren"></label>
@@ -158,11 +191,12 @@ function ask(msg,opt={}){
     d.showModal(); if(opt.input) inp.focus(); if(opt.wide) $('#askMsg').scrollTop=$('#askMsg').scrollHeight;
   });
 }
-let state={ads:[],job:{state:'idle',steps:[]},chrome:false}, editing=null, photos=[];
-let site='marktplaats'; try{ if(localStorage.getItem('portaal-tab')==='vinted') site='vinted'; }catch(e){}
-const siteOf=a=>a.site||'marktplaats';
-const siteName=s=>s==='vinted'?'Vinted':'Marktplaats';
-function applySite(scope,s){ scope.querySelectorAll('[data-site]').forEach(e=>{ e.hidden=e.dataset.site!==s; }); }
+let state={ads:[],job:{state:'idle',steps:[]},chrome:false}, editing=null, editSite='marktplaats', photos=[], tw={}, twFound={}, twTimer=null;
+const SITES={marktplaats:'Marktplaats',vinted:'Vinted',tweakers:'Tweakers'};
+let site='marktplaats'; try{ const t=localStorage.getItem('portaal-tab'); if(SITES[t]) site=t; }catch(e){}
+const siteOf=a=>SITES[a.site]?a.site:'marktplaats';
+const siteName=s=>SITES[s]||'Marktplaats';
+function applySite(scope,s){ scope.querySelectorAll('[data-site]').forEach(e=>{ e.hidden=!e.dataset.site.split(' ').includes(s); }); }
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const busy=()=>['running','waiting'].includes(state.job.state);
 async function api(path,body){
@@ -182,6 +216,7 @@ function render(){
   document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.tab===site));
   $('#cntMp').textContent='('+state.ads.filter(a=>siteOf(a)==='marktplaats').length+')';
   $('#cntVi').textContent='('+state.ads.filter(a=>siteOf(a)==='vinted').length+')';
+  $('#cntTw').textContent='('+state.ads.filter(a=>siteOf(a)==='tweakers').length+')';
   const ads=state.ads.filter(a=>siteOf(a)===site);
   const j=state.job;
   if(j.state==='idle'){ $('#job').innerHTML=''; }
@@ -195,13 +230,18 @@ function render(){
   $('#ads').innerHTML=ads.length?ads.map(a=>{
     const live=!!a.mpItemId||!!a.mpUrl;
     const img=a.photos&&a.photos[0]?`<img src="/photos/${a.id}/${encodeURIComponent(a.photos[0])}" alt="">`:'<div class="ph"></div>';
-    const price=a.priceType&&a.priceType!=='FIXED'?({FAST_BID:'Bieden',BIDDING:'Bieden',FREE:'Gratis',SEE_DESCRIPTION:'Zie omschrijving'}[a.priceType]||a.priceType):(a.price?'€ '+esc(a.price):'geen prijs');
+    const price=a.priceType&&!['FIXED','vraagprijs'].includes(a.priceType)?({FAST_BID:'Bieden',BIDDING:'Bieden',FREE:'Gratis',SEE_DESCRIPTION:'Zie omschrijving',notk:'N.o.t.k.',ruilen:'Ruilen',gratis:'Gratis'}[a.priceType]||a.priceType):(a.price?'€ '+esc(a.price):'geen prijs');
+    const todo=site==='tweakers'?twMissing(a):[];
+    const tw=a.tweakers||{};  // weekregel van Tweakers: telt vanaf de laatste plaatsing of insturing die het portaal kent
+    const twBase=site==='tweakers'?Math.max(0,...[a.lastPosted&&Date.parse(a.lastPosted),tw.submittedAt&&Date.parse(tw.submittedAt),tw.placedAt&&Date.parse(tw.placedAt.slice(0,10)+'T00:00:00')+864e5].filter(x=>x&&!isNaN(x))):0;
+    const again=twBase?new Date(twBase+7*864e5):null;
     return `<div class="ad">${img}<div><h3>${esc(a.title)}</h3>
       <div class="meta"><span class="badge ${live?'live':''}">${live?'Op '+siteName(site):'Concept'}</span>${price} · ${(a.photos||[]).length} foto's
-      ${a.lastPosted?' · laatst geplaatst '+fmtDate(a.lastPosted):''}${a.mpUrl?` · <a href="${esc(a.mpUrl)}" target="_blank" rel="noopener">bekijk</a>`:''}</div></div>
-      <div class="acts"><button class="primary" data-a="repost" data-id="${a.id}" ${busy()?'disabled':''}>${live?'Herplaatsen':'Plaatsen'}</button>
-      <button data-a="edit" data-id="${a.id}">Bewerken</button><button class="danger" data-a="del" data-id="${a.id}">Wissen</button></div></div>`;
-  }).join(''):`<div class="empty">${site==='vinted'?'Nog geen Vinted-artikelen. Log in via "Browser openen / inloggen" en klik daarna op "Artikelen importeren".':'Nog geen advertenties. Maak er een aan, of importeer een bestaande advertentie via zijn Marktplaats-link.'}</div>`;
+      ${a.lastPosted?' · laatst geplaatst '+fmtDate(a.lastPosted):''}${a.mpUrl?` · <a href="${esc(a.mpUrl)}" target="_blank" rel="noopener">bekijk</a>`:''}
+      ${todo.length?' · nog invullen: '+esc(todo.join(', ')):''}${again&&again>new Date()?' · opnieuw plaatsen kan vanaf '+fmtDate(again):''}</div></div>
+      <div class="acts"><button class="primary" data-a="repost" data-id="${a.id}" ${busy()||todo.length?'disabled':''}>${live?'Herplaatsen':'Plaatsen'}</button>
+      <button data-a="edit" data-id="${a.id}">Bewerken</button>${site==='tweakers'?'':`<button data-a="copy" data-id="${a.id}" title="Maakt een concept op het tabblad Tweakers">Naar Tweakers</button>`}<button class="danger" data-a="del" data-id="${a.id}">Wissen</button></div></div>`;
+  }).join(''):`<div class="empty">${site==='tweakers'?'Nog geen advertenties voor Tweakers. Maak er een aan, kopieer er een vanaf Marktplaats of Vinted met "Naar Tweakers", of importeer een advertentie van je account.':site==='vinted'?'Nog geen Vinted-artikelen. Log in via "Browser openen / inloggen" en klik daarna op "Artikelen importeren".':'Nog geen advertenties. Maak er een aan, of importeer een bestaande advertentie via zijn Marktplaats-link.'}</div>`;
 }
 let lastTxt='';
 async function showAuth(){
@@ -230,8 +270,53 @@ setInterval(()=>{ if(!$('#dlg').open&&!$('#ask').open&&!$('#auth').open) refresh
 function drawThumbs(){
   $('#thumbs').innerHTML=photos.map((p,i)=>`<div><img src="${p.file?`/photos/${editing}/${encodeURIComponent(p.file)}`:p.data}" alt=""><button type="button" data-rm="${i}" title="Verwijderen">×</button></div>`).join('');
 }
+function twMissing(a){ const t=a.tweakers||{}, out=[];
+  if(!(t.categoryId||t.productId)) out.push('categorie of product'); if(!t.state) out.push('staat');
+  if((a.priceType||'vraagprijs')==='vraagprijs'&&!a.price) out.push('prijs'); if(!(a.description||'').trim()) out.push('omschrijving'); return out; }
+function drawTw(){
+  const chip=(kind,label,fixed)=>`<span class="chip">${esc(label)}${fixed?'':` <button type="button" data-clear="${kind}" title="Weghalen">×</button>`}</span>`;
+  $('#twProdSel').innerHTML=tw.productId?chip('product',tw.productTitle||('product '+tw.productId)):'';
+  $('#twCatSel').innerHTML=tw.categoryId?chip('category',(tw.categoryTitle||('categorie '+tw.categoryId))+(tw.productId?' (volgt uit het product)':''),!!tw.productId):'';
+  $('#twProdQ').parentElement.hidden=!!tw.productId; $('#twCatQ').parentElement.hidden=!!tw.categoryId;
+  $('#twProdRes').innerHTML=''; $('#twCatRes').innerHTML=''; $('#twProdQ').value=''; $('#twCatQ').value='';
+  const keep=[]; if((tw.deliveryMethods||[]).length) keep.push('verzending'); if((tw.paymentOptions||[]).length) keep.push('betaling');
+  $('#twHint').textContent=(keep.length?'Voor '+keep.join(' en ')+' worden de keuzes van de geïmporteerde advertentie gebruikt.':'Verzending en betaling volgen je voorkeuren op Tweakers.')
+    +' Tweakers wil een titel met alleen de productnaam (geen "nieuw", "sealed" of "te koop") en een Nederlandse tekst.';
+}
+function twSearch(kind,q,box){
+  clearTimeout(twTimer); if(q.trim().length<2){ box.innerHTML=''; return; }
+  twTimer=setTimeout(async()=>{
+    box.textContent='Zoeken…';
+    try{
+      const r=await fetch('/api/tweakers/search?kind='+kind+'&q='+encodeURIComponent(q.trim())); if(r.status===401){ showAuth(); return; }
+      const j=await r.json(); if(j.error){ box.textContent=j.error; return; }
+      twFound[kind]=j.results;
+      box.innerHTML=j.results.length?j.results.map((x,i)=>`<button type="button" data-pick="${kind}" data-i="${i}" ${x.ok?'':'disabled'}>${esc(x.title)}<small>${esc(x.path||'')}${x.ok?'':' · niet toegestaan in Vraag & Aanbod'}</small></button>`).join(''):'Niets gevonden.';
+    }catch(e){ box.textContent='Zoeken lukt nu niet.'; }
+  },350);
+}
+$('#twProdQ').addEventListener('input',e=>twSearch('product',e.target.value,$('#twProdRes')));
+$('#twCatQ').addEventListener('input',e=>twSearch('category',e.target.value,$('#twCatRes')));
+$('#frm').addEventListener('click',e=>{
+  const b=e.target.closest('button[data-pick],button[data-clear]'); if(!b) return;
+  if(b.dataset.clear==='product'){ delete tw.productId; delete tw.productTitle; }
+  if(b.dataset.clear==='category'){ delete tw.categoryId; delete tw.categoryTitle; }
+  if(b.dataset.pick){
+    const x=(twFound[b.dataset.pick]||[])[+b.dataset.i]; if(!x) return;
+    if(b.dataset.pick==='product'){
+      tw.productId=x.id; tw.productTitle=x.title; if(x.category){ tw.categoryId=x.category.id; tw.categoryTitle=x.category.title; }
+      const t=$('#frm').elements.title; if(!t.value.trim()) t.value=x.title.slice(0,100);
+    } else { tw.categoryId=x.id; tw.categoryTitle=x.title; }
+  }
+  drawTw();
+});
 function openForm(ad){
-  editing=ad?ad.id:null; const f=$('#frm'); f.reset(); applySite(f,ad?siteOf(ad):'marktplaats');
+  editing=ad?ad.id:null; editSite=ad?siteOf(ad):(site==='tweakers'?'tweakers':'marktplaats'); const f=$('#frm'); f.reset(); applySite(f,editSite);
+  f.elements.title.maxLength=editSite==='tweakers'?100:60;
+  tw=Object.assign({},(ad&&ad.tweakers)||{}); twFound={};
+  f.elements.twPriceType.value=ad&&['vraagprijs','notk','ruilen','gratis'].includes(ad.priceType)?ad.priceType:'vraagprijs';
+  f.elements.twState.value=tw.state||''; f.elements.twAge.value=tw.age==null?'':tw.age; f.elements.twCosts.value=tw.deliveryCosts||'';
+  f.elements.twWarranty.checked=!!tw.warranty; drawTw();
   $('#frmTitle').textContent=ad?'Advertentie bewerken':'Nieuwe advertentie';
   for(const k of ['title','description','price','priceType','category','mpUrl']) f.elements[k].value=(ad&&ad[k])||(k==='priceType'?'FIXED':'');
   if(![...f.elements.priceType.options].some(o=>o.value===f.elements.priceType.value)) f.elements.priceType.value='OTHER';
@@ -251,11 +336,16 @@ $('#frm').addEventListener('submit',async e=>{
   e.preventDefault(); const f=e.target, body={id:editing,photos};
   for(const k of ['title','description','price','priceType','category','mpUrl']) body[k]=f.elements[k].value;
   body.buyNow=f.elements.buyNow.checked;
+  if(editSite==='tweakers'){
+    const age=parseInt(f.elements.twAge.value,10);
+    body.site='tweakers'; body.priceType=f.elements.twPriceType.value; body.category=tw.categoryTitle||''; delete body.buyNow;
+    body.tweakers=Object.assign({},tw,{state:f.elements.twState.value,age:Number.isFinite(age)&&age>=0?age:null,warranty:f.elements.twWarranty.checked,deliveryCosts:f.elements.twCosts.value});
+  }
   const r=await api('/api/ads',body); if(!r.error) $('#dlg').close();
 });
 $('#btnNew').onclick=()=>openForm(null);
 $('#autoPlace').onchange=e=>api('/api/settings',{autoPlace:e.target.checked});
-$('#btnChrome').onclick=()=>api(site==='vinted'?'/api/vinted/open':'/api/chrome/open');
+$('#btnChrome').onclick=()=>api({vinted:'/api/vinted/open',tweakers:'/api/tweakers/open'}[site]||'/api/chrome/open');
 $('#btnVintedImport').onclick=async()=>{ if(await ask('Alle actieve artikelen van je Vinted-account ophalen en in het portaal bewaren?',{ok:'Importeren'})) api('/api/vinted/import-all'); };
 $('#tabs').addEventListener('click',e=>{ const t=e.target.closest('button'); if(!t) return; site=t.dataset.tab; try{ localStorage.setItem('portaal-tab',site); }catch(e){} render(); });
 $('#btnDiag').onclick=()=>api('/api/diagnose');
@@ -268,12 +358,18 @@ $('#btnLog').onclick=async()=>{
   }
   ask(lines.length?lines.join('\n'):'Het logboek is nog leeg.',{noCancel:true,ok:'Sluiten',wide:true});
 };
-$('#btnImport').onclick=async()=>{ const url=await ask('Plak de link van je advertentie op Marktplaats:',{input:true,placeholder:'https://www.marktplaats.nl/...',ok:'Importeren'}); if(url) api('/api/import',{url}); };
+$('#btnImport').onclick=async()=>{
+  const t=site==='tweakers';
+  const url=await ask(t?'Plak de link van je advertentie op Tweakers (mag ook een verlopen advertentie zijn):':'Plak de link van je advertentie op Marktplaats:',{input:true,placeholder:t?'https://tweakers.net/aanbod/...':'https://www.marktplaats.nl/...',ok:'Importeren'});
+  if(url) api(t?'/api/tweakers/import':'/api/import',{url});
+};
+$('#btnTwImportAll').onclick=async()=>{ if(await ask('Alle actieve advertenties van je Tweakers-account ophalen en in het portaal bewaren?',{ok:'Importeren'})) api('/api/tweakers/import-all'); };
 $('#btnImportAll').onclick=async()=>{ if(await ask('Alle advertenties van je account ophalen en in het portaal bewaren?',{ok:'Importeren'})) api('/api/import-all'); };
 $('#job').addEventListener('click',e=>{ const j=e.target.dataset.j; if(j) api('/api/job/'+j); });
 $('#ads').addEventListener('click',async e=>{
   const {a,id}=e.target.dataset; if(!a) return; const ad=state.ads.find(x=>x.id===id);
   if(a==='edit') openForm(ad);
+  if(a==='copy'){ const r=await api(`/api/ads/${id}/copy`,{site:'tweakers'}); if(r.ad){ site='tweakers'; try{ localStorage.setItem('portaal-tab',site); }catch(e){} render(); openForm(r.ad); } }
   if(a==='del'&&await ask(`"${ad.title}" uit het portaal wissen? De advertentie op ${siteName(siteOf(ad))} blijft staan.`,{ok:'Wissen'})) api(`/api/ads/${id}/delete`);
   // Eén klik is genoeg: het portaal telt eerst 5 seconden af (Annuleren kan), daarna gaat alles vanzelf.
   if(a==='repost') api(`/api/ads/${id}/repost`);

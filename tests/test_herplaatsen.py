@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nagebootste test van het herplaatsen: een nep-browser speelt Marktplaats en Vinted na.
+"""Nagebootste test van het herplaatsen: een nep-browser speelt Marktplaats, Vinted en Tweakers na.
 
 Er wordt geen echte browser en geen echte site gebruikt; de klok is nep, dus de test duurt een paar seconden.
 Draaien:  python3 tests/test_herplaatsen.py
@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time as real_time
 import unittest
+from datetime import datetime, timedelta
 
 TMP = tempfile.mkdtemp(prefix="portaal-test-")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -397,6 +398,306 @@ class VintedTest(unittest.TestCase):
         site = FakeVinted([{"id": 8000000077, "title": "Jas"}])
         self.run_job(site, ad_id)
         self.assertEqual([i["id"] for i in site.items], [9000000001])
+
+
+class FakeTweakers:
+    """Speelt Advertentiebeheer, het afmeldvenster en het plaatsformulier van Tweakers na."""
+
+    def __init__(self, ads, remove_button="Verwijderen", remove_works=True, place_works=True, activation=False, inactive=()):
+        self.ads = [dict(a, buttons=a.get("buttons", [{"text": remove_button, "status": "verwijderd"}] if remove_button else []),
+                         url="%s/aanbod/%s/x.html" % (p.TWEAKERS, a["id"]), status=a.get("status", ""), date=a.get("date", "")) for a in ads]
+        self.inactive = [dict(a, buttons=[], status=a.get("status", "vervallen"), url="%s/aanbod/%s/x.html" % (p.TWEAKERS, a["id"])) for a in inactive]
+        self.remove_works = remove_works
+        self.place_works = place_works
+        self.activation = activation      # Tweakers vraagt na het opslaan een activatiecode uit de e-mail
+        self.pending = None
+        self.popup = None
+        self.clicks = []
+        self.location = p.TWEAKERS + "/aanbod/"
+        self.next_id = 5000001
+        self.title = ""
+
+    def url(self):
+        return self.location
+
+    def goto(self, url):
+        self.location = url
+        self.popup = None
+
+    def close(self):
+        pass
+
+    def try_eval(self, js, default=None):
+        try:
+            return self.eval(js)
+        except Exception:
+            return default
+
+    def place(self):
+        """De advertentie staat (na activeren) bij de actieve advertenties."""
+        self.ads.insert(0, {"id": str(self.next_id), "title": self.title, "url": "%s/aanbod/%d/x.html" % (p.TWEAKERS, self.next_id),
+                            "date": "zojuist", "status": "", "buttons": []})
+        self.next_id += 1
+        self.pending = None
+        self.location = p.TWEAKERS + "/aanbod/%s/x.html" % self.ads[0]["id"]
+
+    def remove(self, item_id):
+        self.ads = [a for a in self.ads if a["id"] != item_id]
+
+    def row(self, js):
+        m = re.search(r'/aanbod/(\d+)/"\]', js)
+        return next((a for a in self.ads if m and a["id"] == m.group(1)), None)
+
+    def eval(self, js):
+        if js == p.TW_ME_JS:
+            return {"on": True, "uid": "346"}
+        if js.startswith("(async function(path,maxPages)"):
+            return [dict(a) for a in (self.inactive if "/inactief/" in js else self.ads)]
+        if "popup__footer .confirm" in js:
+            if js.endswith(".click()"):
+                self.clicks.append("confirm")
+                if self.remove_works:
+                    self.remove(self.popup)
+                self.popup = None
+                return None
+            return self.popup is not None
+        if "popup__title" in js:
+            return "Advertentie verwijderen"
+        if 'managerButtons a[data-popup="twk-va-ad-status-popup"]' in js:
+            row = self.row(js)
+            btn = next((b for b in (row or {}).get("buttons", []) if re.search("verwijder|intrek", b["text"], re.I)), None)
+            if js.endswith('("has")'):
+                return btn is not None
+            if js.endswith('("label")'):
+                return btn["text"]
+            if js.endswith('("click")'):
+                self.clicks.append("remove")
+                self.popup = row["id"]
+                return True
+        if "advertisement_form_submit_submit" in js and "b.click()" in js:
+            self.clicks.append("submit")
+            if not self.place_works:
+                return True
+            if self.activation:
+                self.pending = self.title
+                self.location = p.TWEAKERS + "/aanbod/activeren/"
+            else:
+                self.place()
+            return True
+        if js == p.TW_AFTER_JS:
+            return {"form": "/nieuw/" in self.location, "activation": self.pending is not None,
+                    "errors": ["Prijs is verplicht"] if "/nieuw/" in self.location else []}
+        if js == p.DIAGNOSE:
+            return {"url": self.location}
+        raise AssertionError("Onverwacht script in de test: %s" % js[:80])
+
+
+class TweakersTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeTime()
+        p.time = self.clock
+        p.save_ads([])
+        p.save_settings({"autoPlace": True})
+        p.JOB.update(state="running", title="test", steps=[], skip=False, cancel=False, canSkip=False)
+        self.verified = True
+        p.tweakers_fill = lambda page, ad: (page.goto(p.TW_NEW), ([], [], self.verified, page.activation))[1]
+
+    def ad(self, title="Apple Watch Ultra 2", item_id="4000001", days_ago=10, **tw):
+        ad = p.upsert_ad({"site": "tweakers", "title": title, "description": "Tekst", "price": "450,00", "priceType": "vraagprijs",
+                          "mpUrl": ("%s/aanbod/%s/x.html" % (p.TWEAKERS, item_id)) if item_id else "",
+                          "tweakers": dict({"categoryId": 930, "categoryTitle": "Smartwatches", "state": "goede staat"}, **tw)})
+        if days_ago is not None:
+            p.update_ad(ad["id"], lastPosted=(datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%S"))
+        return ad["id"]
+
+    def run_job(self, site, ad_id):
+        site.title = p.get_ad(ad_id)["title"]
+        p.job_tweakers_repost(site, ad_id)
+
+    def msgs(self):
+        return " | ".join(s["msg"] for s in p.JOB["steps"])
+
+    def test_eerste_keer_plaatsen_zonder_tussenkomst(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        site = FakeTweakers([{"id": "4000009", "title": "Iets anders"}])
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, ["submit"])
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "5000001")
+        self.assertNotIn("action", [s["kind"] for s in p.JOB["steps"]])
+
+    def test_herplaatsen_na_een_week(self):
+        ad_id = self.ad()
+        site = FakeTweakers([{"id": "4000001", "title": "Apple Watch Ultra 2"}, {"id": "4000002", "title": "Kabel"}])
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, ["remove", "confirm", "submit"])
+        self.assertEqual([a["id"] for a in site.ads], ["5000001", "4000002"])
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "5000001")
+        self.assertNotIn("action", [s["kind"] for s in p.JOB["steps"]])
+
+    def test_binnen_een_week_wordt_geweigerd(self):
+        ad_id = self.ad(days_ago=2)
+        site = FakeTweakers([{"id": "4000001", "title": "Apple Watch Ultra 2"}])
+        with self.assertRaises(RuntimeError) as err:
+            self.run_job(site, ad_id)
+        self.assertIn("binnen een week", str(err.exception))
+        self.assertEqual(site.clicks, [])
+        self.assertEqual(len(site.ads), 1)
+
+    def test_datum_uit_de_lijst_telt_ook(self):
+        ad_id = self.ad(days_ago=None)  # geïmporteerd: het portaal kent alleen de datum uit de lijst van Tweakers
+        site = FakeTweakers([{"id": "4000001", "title": "Apple Watch Ultra 2", "date": "2 uur geleden"}])
+        with self.assertRaises(RuntimeError):
+            self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, [])
+
+    def test_onbekende_datum_wordt_geweigerd(self):
+        ad_id = self.ad(days_ago=None)
+        site = FakeTweakers([{"id": "4000001", "title": "Apple Watch Ultra 2", "date": "onleesbaar"}])
+        with self.assertRaises(RuntimeError) as err:
+            self.run_job(site, ad_id)
+        self.assertIn("kan niet zien wanneer", str(err.exception))
+        self.assertEqual(site.clicks, [])
+
+    def test_oude_advertentie_is_al_verlopen(self):
+        ad_id = self.ad(days_ago=40)
+        long_ago = (datetime.now() - timedelta(days=40)).strftime("%d-%m-%Y")
+        site = FakeTweakers([{"id": "4000002", "title": "Kabel"}], inactive=[{"id": "4000001", "title": "Apple Watch Ultra 2", "date": long_ago}])
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, ["submit"])
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "5000001")
+
+    def test_activatiecode_wacht_op_de_gebruiker(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        site = FakeTweakers([], activation=True)
+        self.clock.after(600, site.place)  # tien minuten later vult de gebruiker de code uit de e-mail in
+        self.run_job(site, ad_id)
+        self.assertIn("activatiecode", self.msgs())
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "5000001")
+
+    def test_verwijderknop_onbekend_gebruiker_haalt_zelf_weg(self):
+        ad_id = self.ad()
+        site = FakeTweakers([{"id": "4000001", "title": "Apple Watch Ultra 2"}], remove_button="")
+        self.clock.after(120, lambda: site.remove("4000001"))
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, ["submit"])
+        self.assertIn("kon de oude advertentie niet zelf weghalen", self.msgs())
+        self.assertEqual([a["id"] for a in site.ads], ["5000001"])
+
+    def test_nooit_op_verkocht_klikken(self):
+        ad_id = self.ad()
+        site = FakeTweakers([{"id": "4000001", "title": "Apple Watch Ultra 2", "buttons": [{"text": "Verkocht", "status": "verkocht"}]}])
+        self.clock.after(60, lambda: p.JOB.update(skip=True))
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, [])
+        self.assertEqual(len(site.ads), 1)
+        self.assertIn("Er is niets geplaatst", self.msgs())
+
+    def test_verwijderen_lukt_niet_dan_wordt_er_niets_geplaatst(self):
+        ad_id = self.ad()
+        site = FakeTweakers([{"id": "4000001", "title": "Apple Watch Ultra 2"}], remove_works=False)
+        with self.assertRaises(RuntimeError):
+            self.run_job(site, ad_id)
+        self.assertNotIn("submit", site.clicks)
+
+    def test_onvolledig_concept_wordt_geweigerd(self):
+        ad_id = self.ad(item_id="", days_ago=None, state="")
+        site = FakeTweakers([])
+        with self.assertRaises(RuntimeError) as err:
+            self.run_job(site, ad_id)
+        self.assertIn("staat", str(err.exception))
+        self.assertEqual(site.clicks, [])
+
+    def test_formulier_klopt_niet_dan_niet_automatisch_plaatsen(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        self.verified = False
+        site = FakeTweakers([])
+        self.clock.after(300, site.place)  # de gebruiker controleert en slaat zelf op
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, [])
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "5000001")
+
+    def test_plaatsen_mislukt_gebruiker_maakt_het_af(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        site = FakeTweakers([], place_works=False)
+        self.clock.after(300, site.place)
+        self.run_job(site, ad_id)
+        self.assertIn("niet geplaatst en meldt: Prijs is verplicht", self.msgs())
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "5000001")
+
+    def test_elders_opnieuw_geplaatst_telt_voor_de_weekregel(self):
+        ad_id = self.ad(item_id="4000001", days_ago=30)
+        site = FakeTweakers([{"id": "4000077", "title": "Apple Watch Ultra 2", "date": "gisteren"}])
+        with self.assertRaises(RuntimeError):
+            self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, [])
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "4000077")
+
+    def test_daarna_opnieuw_klikken_maakt_geen_dubbele(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        site = FakeTweakers([])
+        self.run_job(site, ad_id)
+        p.JOB.update(steps=[])
+        with self.assertRaises(RuntimeError):
+            self.run_job(site, ad_id)
+        self.assertEqual(len(site.ads), 1)
+
+    def test_concept_met_titel_van_een_actieve_advertentie_wordt_alleen_gekoppeld(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        site = FakeTweakers([{"id": "4000055", "title": "Apple Watch Ultra 2", "date": "gisteren"}])
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, [])                      # een concept haalt niets weg en plaatst geen tweede
+        self.assertEqual(len(site.ads), 1)
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "4000055")
+        self.assertIn("nu gekoppeld", self.msgs())
+
+    def test_pas_geplaatst_en_weer_weggehaald_telt_voor_de_weekregel(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        site = FakeTweakers([], inactive=[{"id": "4000066", "title": "Apple Watch Ultra 2", "date": "gisteren"}])
+        with self.assertRaises(RuntimeError) as err:
+            self.run_job(site, ad_id)
+        self.assertIn("eerdere advertentie met deze titel", str(err.exception))
+        self.assertEqual(site.clicks, [])
+
+    def test_ingestuurd_maar_niet_geactiveerd_wordt_niet_nog_eens_ingestuurd(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        site = FakeTweakers([], activation=True)
+        self.run_job(site, ad_id)                              # wacht een half uur (nepklok) en stopt dan
+        self.assertIn("staat nog niet bij je actieve advertenties", self.msgs())
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "")
+        p.JOB.update(steps=[])
+        with self.assertRaises(RuntimeError) as err:
+            self.run_job(site, ad_id)
+        self.assertIn("ingestuurd", str(err.exception))
+        self.assertEqual(site.clicks, ["submit"])
+
+    def test_na_later_activeren_koppelt_een_tweede_klik_zonder_te_plaatsen(self):
+        ad_id = self.ad(item_id="", days_ago=None)
+        site = FakeTweakers([], activation=True)
+        self.run_job(site, ad_id)
+        site.place()                                           # de gebruiker activeert pas nadat het portaal is gestopt met wachten
+        p.JOB.update(steps=[])
+        self.run_job(site, ad_id)
+        self.assertEqual(site.clicks, ["submit"])
+        self.assertEqual(p.get_ad(ad_id)["mpItemId"], "5000001")
+        self.assertIn("nu gekoppeld", self.msgs())
+
+    def test_datums_en_kenmerken(self):
+        today = datetime(2026, 12, 11, 10, 30)
+        self.assertEqual(p.tw_parse_date("3 dec", today), (datetime(2026, 12, 3), False))
+        self.assertEqual(p.tw_parse_date("28 dec", today), (datetime(2025, 12, 28), False))
+        self.assertEqual(p.tw_parse_date("zondag", today), (datetime(2026, 12, 6), False))
+        self.assertEqual(p.tw_parse_date("8 minuten geleden", today), (today, True))
+        self.assertEqual(p.tw_parse_date("onzin", today), (None, False))
+        self.assertEqual(p.tw_allowed_from(datetime(2026, 12, 3), False), datetime(2026, 12, 11))
+        ptype, price, tw = p.tw_from_specs({"vraagprijs": "€ 1.500,-", "staat": "Zichtbaar gebruikt", "leeftijd": "36 maanden", "garantie": "Nee",
+                                            "verzendkosten": "Exclusief", "verzending": "ophalen, (pakket)post nationaal en koerier",
+                                            "betaling": "contant en betaalverzoek"})
+        self.assertEqual((ptype, price, tw["state"], tw["age"], tw["deliveryMethods"], tw["paymentOptions"]),
+                         ("vraagprijs", "1500,00", "gebruikssporen", 36, ["2", "3", "5"], ["1", "9"]))
+        self.assertEqual(p.tw_from_specs({"vraagprijs": "N.o.t.k."})[0], "notk")
+        self.assertTrue(p.tw_waiting({"status": "", "buttons": [{"text": "Activeren"}]}))
+        self.assertFalse(p.tw_waiting({"status": "vervallen", "buttons": [{"text": "Heractiveren"}]}))
+        self.assertFalse(p.tw_waiting({"status": "inactief", "buttons": []}))
 
 
 if __name__ == "__main__":

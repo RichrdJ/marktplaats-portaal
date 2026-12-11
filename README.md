@@ -1,7 +1,8 @@
-# Advertentieportaal (Marktplaats en Vinted)
+# Advertentieportaal (Marktplaats, Vinted en Tweakers)
 
-Lokaal portaal om je eigen Marktplaats-advertenties en Vinted-artikelen te bewaren, te bewerken en met één knop
-te herplaatsen (oude advertentie verwijderen, nieuwe plaatsen) zonder dat je verder iets hoeft te doen.
+Lokaal portaal om je eigen Marktplaats-advertenties, Vinted-artikelen en advertenties in Vraag & Aanbod van
+Tweakers te bewaren, te bewerken en met één knop te (her)plaatsen (oude advertentie verwijderen, nieuwe
+plaatsen) zonder dat je verder iets hoeft te doen.
 
 - Bewaart titel, beschrijving, prijs, categorie, kenmerken en foto's lokaal in `data/`.
 - Importeert bestaande advertenties van je account.
@@ -25,7 +26,8 @@ te herplaatsen (oude advertentie verwijderen, nieuwe plaatsen) zonder dat je ver
 
 Het portaal wacht alleen nog op jou als het niet anders kan:
 
-- je bent uitgelogd bij Marktplaats of Vinted (inloggen doe je zelf);
+- je bent uitgelogd bij Marktplaats, Vinted of Tweakers (inloggen doe je zelf);
+- Tweakers stuurt een activatiecode per e-mail (zie hieronder);
 - de site vraagt om een captcha of een andere controle;
 - Marktplaats meldt bij het verwijderen dat er via Marktplaats voor de advertentie is betaald, of dat er een
   betaald abonnement op loopt: die keuze maakt het portaal niet voor je;
@@ -48,6 +50,39 @@ Ook Vinted kan accounts beperken bij het herhaaldelijk verwijderen en opnieuw pl
 Vinted vult op het formulier soms zelf kenmerken in (bijvoorbeeld *materiaal*, op basis van foto's en titel).
 Wat niet in je oorspronkelijke artikel stond, haalt het portaal bij aanbevolen velden weer weg en meldt het in
 het logboek, zodat het nieuwe artikel gelijk is aan het oude.
+
+## Tweakers (Vraag & Aanbod)
+
+Het tabblad **Tweakers** werkt met advertenties in Vraag & Aanbod:
+
+- **Nieuwe advertentie**: titel, omschrijving, prijs (vraagprijs, n.o.t.k., ruilen of gratis), staat, leeftijd,
+  garantie, verzendkosten en foto's. Categorie en (optioneel) het product uit de Pricewatch kies je met een
+  zoekveld dat rechtstreeks in Tweakers zoekt. Verzending en betaling volgen je voorkeuren op Tweakers.
+- **Naar Tweakers** (knop bij elke advertentie op de tabbladen Marktplaats en Vinted): maakt een concept voor
+  Tweakers met dezelfde titel, tekst, prijs en foto's. Vul daarna categorie en staat in en klik op *Plaatsen*.
+- **Importeren**: alle actieve advertenties van je account, of één advertentie via zijn link. Dat laatste werkt
+  ook voor een verlopen advertentie; die komt dan als concept in het portaal.
+- **Plaatsen / Herplaatsen**: het portaal vult het formulier in, klikt op *Advertentie opslaan* en meldt
+  *Geplaatst* pas als de advertentie bij je actieve advertenties staat.
+- **Geen dubbele advertenties**: staat er al een actieve advertentie met dezelfde titel op je account, dan
+  koppelt *Plaatsen* die alleen aan het concept. Er komt geen tweede naast te staan en er wordt niets weggehaald.
+
+Tweakers heeft eigen regels, en het portaal houdt zich daaraan:
+
+- **Eén week wachten.** De voorwaarden van Vraag & Aanbod verbieden om binnen een week na plaatsing dezelfde
+  advertentie opnieuw te plaatsen. Het portaal weigert dat en noemt de datum vanaf wanneer het mag. Is alleen
+  de dag van plaatsing bekend, dan telt het portaal een dag extra. De regel telt ook voor een advertentie met
+  dezelfde titel die kort geleden is geplaatst en inmiddels is verkocht, verlopen of weggehaald, en voor een
+  advertentie die het portaal heeft ingestuurd maar die nog op activatie wacht.
+- **Activatiecode.** Tweakers kan per advertentie een activatiecode naar je e-mailadres sturen. Het portaal
+  wacht dan een half uur tot je de code hebt ingevuld (in de browser van het portaal, of via de link in de
+  e-mail). Activeer je later, klik dan nog een keer op *Plaatsen*: het portaal koppelt de advertentie dan.
+  Volgens Tweakers vervalt deze stap als je tweestapsverificatie op je account aanzet.
+- **Titel en tekst.** Tweakers wil alleen de productnaam in de titel (geen *nieuw*, *sealed*, *te koop*) en een
+  Nederlandse tekst. Het portaal waarschuwt bij zulke woorden in de titel, maar past je tekst niet aan.
+- Bij herplaatsen meldt het portaal de oude advertentie af via *Advertentiebeheer*. Vindt het de knop daarvoor
+  niet, dan vraagt het je om de advertentie zelf weg te halen en plaatst het tot die tijd niets. Het portaal
+  klikt nooit op *Verkocht*.
 
 ## Variant 1: Docker (eigen browser in de container)
 
@@ -131,4 +166,5 @@ python3 tests/test_herplaatsen.py
 ```
 
 Dit speelt het herplaatsen na met een nep-browser (geen echte site, geen account nodig) en controleert
-onder meer dat er niets wordt geplaatst als het verwijderen mislukt.
+onder meer dat er niets wordt geplaatst als het verwijderen mislukt, en dat de weekregel van Tweakers wordt
+gevolgd.
